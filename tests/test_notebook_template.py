@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-NOTEBOOK = Path(__file__).resolve().parents[1] / 'notebooks/qwen_benchmark_template.ipynb'
+NOTEBOOK = Path(__file__).resolve().parents[1] / 'templates/qwen_benchmark_template.ipynb'
 NB = json.loads(NOTEBOOK.read_text())
 CODE = [c['source'] for c in NB['cells'] if c['cell_type']=='code']
 REMOTE_CELL = next(s for s in CODE if s.startswith('REMOTE_WORKER ='))
