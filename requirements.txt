@@ -1,0 +1,9 @@
+# Local notebook environment; vLLM is installed separately on the GPU VM by the course kit.
+jupyterlab
+
+# Used when inspecting the course kit and running its optional local analysis.
+pandas
+pillow
+numpy
+scipy
+matplotlib

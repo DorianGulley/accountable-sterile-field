@@ -1,0 +1,33 @@
+# Local environments and Python caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Machine and editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Credentials and local environment configuration
+.env
+.env.*
+!.env.example
+.config/gcloud/
+credentials*.json
+service-account*.json
+
+# Downloaded course data, generated requests, results and logs
+qwen_benchmark_runs/
+qwen-sample/
+student_kit_full.tgz
+kit/
+data/
+frames/
+pkg/
+results/
+runs/
+*.log
