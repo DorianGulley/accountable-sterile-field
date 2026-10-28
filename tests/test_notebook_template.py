@@ -82,9 +82,58 @@ class NotebookTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.plan(EXECUTE_CLOUD=True)
 
+    def worker_helpers(self):
+        nodes = [n for n in ast.parse(REMOTE).body if isinstance(n, ast.FunctionDef)
+                 and n.name in {'rebase_image_urls', 'load_validator'}]
+        ns = {'Path': Path, 'json': json, 'ast': ast}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), '<helpers>', 'exec'), ns)
+        return ns
+
+    def test_v2_image_paths_include_single_and_chunked_units(self):
+        rebase = self.worker_helpers()['rebase_image_urls']
+        image = lambda: {'type': 'image_url', 'image_url': {
+            'url': 'file:///data/pkg/frames/q0001/f000.jpg'}}
+        units = [{'messages': [{'content': [image()]}]},
+                 {'chunks': [{'frames': [image()]}]}]
+        pkg = Path('/data/runs/test-v2/pkg')
+        rebase(units, pkg)
+        for img in (units[0]['messages'][0]['content'][0],
+                    units[1]['chunks'][0]['frames'][0]):
+            self.assertEqual(img['image_url']['url'],
+                             'file:///data/runs/test-v2/pkg/frames/q0001/f000.jpg')
+        for url in ('https://example.com/image.jpg', 'file:///data/pkg/frames/../x'):
+            with self.assertRaises(ValueError):
+                rebase({'type': 'image_url', 'image_url': {'url': url}}, pkg)
+
+    def test_validator_loads_helper_without_running_runner(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory) / 'run_units.py'
+            runner.write_text("def first_obj(text): return json.loads(text)\n"
+                              "def valid(text, ids, W): return first_obj(text)\n"
+                              "raise AssertionError('Runner imported')\n")
+            valid = self.worker_helpers()['load_validator'](runner)
+            self.assertEqual(valid('{"P1": "E"}', ['P1'], 3), {'P1': 'E'})
+
+    def test_generated_remote_python_and_launcher_syntax(self):
+        ns = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(subprocess, 'run', side_effect=AssertionError('Cloud called')):
+                for source in CODE[:2]: exec(source, ns)
+        generated = []
+        ns['remote_python'] = lambda source, capture=False: generated.append(source) or ''
+        ns['ssh'] = lambda *args, **kwargs: ''
+        with contextlib.redirect_stdout(io.StringIO()):
+            for source in CODE[2:]: exec(source, ns)
+        self.assertGreaterEqual(len(generated), 3)
+        for source in generated: compile(source, '<remote-python>', 'exec')
+        subprocess.run(['bash', '-n'], input=ns['launcher'], text=True, check=True)
+        self.assertIn('bash kit/vm/vm_setup.sh', ns['launcher'])
+        self.assertIn('bash kit/vm/start_server.sh qwen', ns['launcher'])
+
     def test_actual_kit_inventory_when_available(self):
         import tarfile,pickle
-        archive=Path('/tmp/qwen-benchmark-review/student_kit_full.tgz')
+        archive=NOTEBOOK.parents[1] / 'notebooks/qwen_benchmark_runs/sample-001/student_kit_v2.tgz'
         if not archive.exists(): self.skipTest('Optional course kit is not present')
         try: import pandas
         except ImportError: self.skipTest('Optional pandas is not present')

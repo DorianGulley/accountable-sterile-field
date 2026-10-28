@@ -27,6 +27,7 @@ service-account*.json
 qwen_benchmark_runs/
 qwen-sample/
 student_kit_full.tgz
+student_kit_v2.tgz
 kit/
 data/
 frames/
