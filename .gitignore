@@ -35,3 +35,6 @@ pkg/
 results/
 runs/
 *.log
+
+output/
+tmp/
