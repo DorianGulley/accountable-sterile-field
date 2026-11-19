@@ -203,6 +203,9 @@ def main():
     parser.add_argument('--kit', type=Path, required=True, help='Trusted course student_kit_v2.tgz (contains a pickle)')
     parser.add_argument('--out', type=Path, required=True, help='Report directory')
     parser.add_argument('--conditions', nargs='+', choices=CONDITIONS, default=list(CONDITIONS))
+    parser.add_argument('--qids-file', type=Path,
+                        help='Optional JSON list of qids (or a selection.json) that defines the expected windows; '
+                             'use the same file for every arm and the baseline so they are scored on identical windows')
     args = parser.parse_args()
     with tarfile.open(args.kit) as archive:
         members = {m.name.removeprefix('./'): m for m in archive.getmembers()}
@@ -212,6 +215,13 @@ def main():
     if any(r['cond'] not in CONDITIONS for r in records):
         raise ValueError('Results contain an unknown condition')
     records = [r for r in records if r['cond'] in args.conditions]
+    if args.qids_file:
+        scope = [x['qid'] if isinstance(x, dict) else x for x in json.loads(args.qids_file.read_text())]
+        if not scope or set(scope) - set(windows):
+            raise ValueError('--qids-file is empty or lists windows that are not in the kit')
+        windows = {q: windows[q] for q in scope}
+        # Results outside the scope (e.g. a full baseline scored on a test split) are not part of this report.
+        records = [r for r in records if r['qid'] in windows]
     people, units, failures = evaluate(records, windows, intervals, args.conditions)
     args.out.mkdir(parents=True, exist_ok=True)
     sections = []
@@ -273,7 +283,8 @@ All rates are fractions (0–1); N/A means an undefined denominator. Descriptive
 '''
     provenance = dict(results=str(args.results.resolve()), kit=str(args.kit.resolve()),
                       results_sha256=hashlib.sha256(args.results.read_bytes()).hexdigest(),
-                      kit_sha256=hashlib.sha256(args.kit.read_bytes()).hexdigest(), conditions=args.conditions)
+                      kit_sha256=hashlib.sha256(args.kit.read_bytes()).hexdigest(), conditions=args.conditions,
+                      qids_file=str(args.qids_file.resolve()) if args.qids_file else None, windows=len(windows))
     (args.out / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
     report = notes + '\n\n' + '\n\n'.join(sections) + '\n'
     (args.out / 'report.md').write_text(report)
