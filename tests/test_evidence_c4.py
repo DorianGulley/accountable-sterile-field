@@ -9,9 +9,47 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts')); sys.path.insert(0, str(ROOT / 'tests'))
+sys.path.insert(0, str(ROOT / 'scripts'))
 import evidence_c4 as E
-from test_arms import unit as base_unit
+
+SYSTEM = ('You are an expert observer of sterile technique in an orthopedic operating room.\n'
+          'You will see {N} frames from a {W}-second clip recorded by a fixed wall camera,\n'
+          'sampled at 5 frames per second. Each frame is preceded by its timestamp.\n')
+QUESTION = 'For EACH labeled person, choose exactly ONE option ... Labeled persons in this clip: {ids} ... between 0 and {W}'
+C3 = {'P1': 'P1: in the scrub zone [sterile]',
+      'P2': 'P2: in the outside zone [unsterile] (0.0–2.0 s), then in the scrub zone [sterile] (2.0–3.0 s)'}
+C2 = {'P1': 'P1: in a sterile zone', 'P2': 'P2: in an unsterile zone (0.0–2.0 s), then in a sterile zone (2.0–3.0 s)'}
+
+
+def frames(qid, n):
+    out = []
+    for k in range(n):
+        out += [{'type': 'text', 'text': f'<t={k / 5:.1f} s>'},
+                {'type': 'image_url', 'image_url': {'url': f'file:///data/pkg/frames/{qid}/f{k:03d}.jpg'}}]
+    return out
+
+
+def context(cond):
+    lines = [] if cond == 'C0' else ['Surgical phase: surgery']
+    if cond == 'C2': lines += list(C2.values())
+    if cond in ('C3', 'C4', 'C4g'): lines += list(C3.values())
+    return lines
+
+
+def base_unit(qid, cond, W, ids=('P1', 'P2')):
+    """Same structure as the kit builder's output (single for 3/8 s, chunked for 32 s)."""
+    ids = list(ids); n = W * 5
+    system = SYSTEM.format(N=n, W=W) + {'C4': '\nCOMMENTARY', 'C4g': '\nGUIDELINES'}.get(cond, '')
+    ctx = [{'type': 'text', 'text': '\n'.join(context(cond))}] if context(cond) else []
+    question = {'type': 'text', 'text': QUESTION.format(ids=', '.join(ids), W=W)}
+    base = dict(custom_id=f'{qid}|{cond}', qid=qid, cond=cond, W=W, ids=ids)
+    if W != 32:
+        return dict(base, kind='single', messages=[{'role': 'system', 'content': system},
+                                                   {'role': 'user', 'content': frames(qid, n) + ctx + [question]}])
+    pairs = frames(qid, n)
+    chunks = [dict(system=system.replace('frames', f'part {j + 1} frames'), frames=pairs[j * 80:(j + 1) * 80],
+                   a=j * 8.0, b=(j + 1) * 8.0) for j in range(4)]
+    return dict(base, kind='chunked', chunks=chunks, ctx=ctx, question=question['text'])
 
 spec = importlib.util.spec_from_file_location('analysis', ROOT / 'scripts/analyze_baseline.py')
 A = importlib.util.module_from_spec(spec); spec.loader.exec_module(A)
@@ -464,17 +502,64 @@ class MakeTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
-    def test_option_is_accepted_and_scripts_are_uploaded(self):
+    """Preview-mode checks of the template's idea-1 settings; nothing is executed in the cloud."""
+    def setUp(self):
+        nb = json.loads((ROOT / 'templates/qwen_benchmark_template.ipynb').read_text())
+        self.code = [c['source'] for c in nb['cells'] if c['cell_type'] == 'code']
+
+    def plan(self, **overrides):
         import contextlib, io
-        from test_arms import NotebookArmTests
-        helper = NotebookArmTests('test_baseline_configuration_is_unchanged'); helper.setUp()
-        ns = helper.plan(ARMS=['evidence-c4'], ARMS_SCRIPTS_DIR=str(ROOT / 'scripts'))
+        ns = {}
+        exec(self.code[0], ns); ns.update(overrides)
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(self.code[1], ns)
+        return ns
+
+    def worker(self):
+        import ast
+        return ast.literal_eval(ast.parse(next(s for s in self.code if s.startswith('REMOTE_WORKER ='))).body[0].value)
+
+    def worker_function(self, name):
+        import ast
+        node = next(n for n in ast.parse(self.worker()).body if isinstance(n, ast.FunctionDef) and n.name == name)
+        ns = {'random': __import__('random')}  # the worker imports random at module level
+        exec(compile(ast.Module(body=[node], type_ignores=[]), name, 'exec'), ns)
+        return ns[name]
+
+    def test_baseline_configuration_is_unchanged(self):
+        ns = self.plan()
+        self.assertNotIn('arms', ns['config']); self.assertEqual(ns['requests_planned'], 12)
+
+    def test_option_validation_upload_list_and_estimate(self):
+        ok = dict(ARMS=['evidence-c4'], ARMS_SCRIPTS_DIR=str(ROOT / 'scripts'))
+        ns = self.plan(**ok)
         self.assertEqual(ns['config']['arms'], ['evidence-c4'])
-        names = {p.name for p in ns['arm_scripts']}
-        self.assertTrue({'evidence_c4.py', 'c4_evidence.schema.json'} <= names)
+        self.assertEqual({p.name for p in ns['arm_scripts']}, {'evidence_c4.py', 'c4_evidence.schema.json'})
         self.assertGreater(ns['arm_hours'], 0)
-        worker = next(s for s in helper.code if s.startswith('REMOTE_WORKER ='))
+        for bad in [dict(ARMS=['4']), dict(ARMS=['1']), dict(ARMS=['1+4']), dict(ARMS='evidence-c4'),
+                    dict(ARM_SPLIT='train'), dict(DEV_SESSIONS=0), dict(ARMS_SCRIPTS_DIR='/nonexistent')]:
+            with self.assertRaises(ValueError, msg=bad):
+                self.plan(**{**ok, **bad})
+
+    def test_worker_runs_only_evidence_c4_with_smoke_test_and_retry(self):
+        worker = self.worker()
+        compile(worker, 'worker', 'exec')
         self.assertIn("'evidence_c4.py', 'smoke'", worker)
+        self.assertIn("'--retry-failed'", worker)
+        for gone in ('arms_lib', 'make_arms', 'run_two_stage', 'out_arm-4', 'arm_conditions'):
+            self.assertNotIn(gone, worker)
+
+    def test_split_is_by_whole_sessions_and_reproducible(self):
+        split = self.worker_function('arm_split')
+        windows = {f'q{i:02d}': dict(session=f'S{i % 6}') for i in range(30)}
+        c = dict(arm_split='dev', dev_sessions=2, seed=2026)
+        dev = split(sorted(windows), windows, c); test = split(sorted(windows), windows, dict(c, arm_split='test'))
+        self.assertEqual(split(sorted(windows), windows, c), dev)
+        self.assertFalse({windows[q]['session'] for q in dev} & {windows[q]['session'] for q in test})
+        self.assertEqual(len({windows[q]['session'] for q in dev}), 2); self.assertEqual(len(dev) + len(test), 30)
+        self.assertEqual(split(['q01'], windows, dict(c, arm_split='all')), ['q01'])
+        with self.assertRaises(ValueError):
+            split(sorted(windows), windows, dict(c, dev_sessions=6))
 
 
 if __name__ == '__main__':

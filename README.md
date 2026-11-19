@@ -58,41 +58,11 @@ class labels never become “no violation.” Failure cases identify observable
 errors for review; causal explanations require inspecting the source frames.
 Results are descriptive, without confidence intervals or significance tests.
 
-## Improvement arms (ideas 1 and 4)
+## Idea 1: C4 evidence first (`evidence-c4`)
 
-The template can run improvement arms instead of the baseline. Set `ARMS` in the
-configuration cell; the notebook's "Improvement-arm settings" section explains each option.
-Model, weights, decoding, frames and server flags stay as in the baseline, and the kit is not
-modified: the arm scripts transform the kit builder's `requests_qwen.jsonl`.
-
-| Arm | Change | Script |
-|---|---|---|
-| `4` | grounded context: the condition's zone/phase lines framed as position information, plus fixed usage rules | `make_arms.py`, then the kit's `vm/run_units.py` |
-| `1` | evidence first: one context-free extraction per window, then a text-only decision with the original context | `make_arms.py`, `run_two_stage.py` |
-| `1+4` | the same shared extraction, then a decision with the grounded context | `make_arms.py`, `run_two_stage.py` |
-
-All prompt text lives in [`scripts/arms_lib.py`](scripts/arms_lib.py); its `PROMPT_VERSION`
-hash is saved with the outputs. Change prompts only on the development split, then use a new
-`RUN_ID` for the test split.
-
-Score each arm and the existing baseline on the same windows, then compare:
-
-```bash
-R=notebooks/qwen_benchmark_runs/<arms RUN_ID>/results
-K=notebooks/qwen_benchmark_runs/<arms RUN_ID>/student_kit_v2.tgz
-for arm in 4 1 1+4; do
-  .venv/bin/python scripts/analyze_baseline.py --results $R/out_arm-$arm.jsonl --kit $K \
-    --conditions C3 --qids-file $R/selection.json --out results/arms/arm-$arm
-done
-.venv/bin/python scripts/analyze_baseline.py --results <baseline>/out_qwen_bf16.jsonl --kit $K \
-  --conditions C3 --qids-file $R/selection.json --out results/arms/baseline
-.venv/bin/python scripts/compare_arms.py baseline=results/arms/baseline arm-4=results/arms/arm-4 \
-  arm-1=results/arms/arm-1 arm-1+4=results/arms/arm-1+4 --out results/arms/comparison.md
-```
-
-Offline tests: `python3 -I tests/test_arms.py` (no network, GPU or course data).
-
-### C4 evidence-first arm (`evidence-c4`)
+This branch isolates idea 1. The template's only improvement option is `ARMS = ["evidence-c4"]`;
+an empty list keeps the normal baseline run. Model, weights, BF16, frames, 5 fps, resolution,
+server flags and scoring stay as in the baseline, and the kit is not modified.
 
 Implements [`docs/c4_evidence_first_handoff.md`](docs/c4_evidence_first_handoff.md) in
 [`scripts/evidence_c4.py`](scripts/evidence_c4.py) with the companion structural schema
@@ -102,12 +72,11 @@ installs `jsonschema`, builds immutable per-window manifests, reports estimated 
 parts in `arms/evidence_c4_make.json`, and runs a structured-output smoke test before any long work.
 Failed and over-limit units carry an `error` and are scored as invalid, never as E.
 
-For the agreed Strategy 2 experiment, use **`ARMS = ["evidence-c4"]`**, not `['1']`.
 The local working notebook is `notebooks/qwen_evidence_c4.ipynb`: it selects C4 and
 development sessions, has a new run ID, and remains in preview mode. Researcher
 working notebooks are ignored by Git. The reusable template keeps its baseline default.
 
-#### Recovery and cached evidence
+### Recovery and cached evidence
 
 Successful matching units are skipped on resume. Failed units remain in the scoring
 file as invalid until explicitly retried. The notebook's evidence-c4 invocation

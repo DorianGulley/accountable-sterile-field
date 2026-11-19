@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C4 evidence-first arm ("evidence-c4"), implemented from c4_evidence_first_handoff.md.
+"""Idea 1, C4 evidence first ("evidence-c4"), implemented from docs/c4_evidence_first_handoff.md.
 
 Same model for both stages: per-part visual extraction (frames + original C4 context), then one
 text-only classification per window. Weights, BF16, frames, 5 fps, resolution and the final scoring
@@ -33,8 +33,6 @@ import urllib.error
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import arms_lib as L  # noqa: E402  (unit parsing helpers shared with the other arms)
 
 ARM = 'evidence-c4'
 DOMAINS = ('zone_identity', 'person_zone', 'proximity', 'orientation', 'contact', 'entry', 'passing')
@@ -175,6 +173,34 @@ def num(x):
     return f'{x:g}'
 
 
+# ---------- reading the kit's built units (single for 3/8 s, chunked for 32 s) ----------
+
+def frame_pairs(content):
+    """Number of leading (timestamp text, image) items of a user content list, as in the kit's to_unit()."""
+    i = 0
+    while (i + 1 < len(content) and content[i].get('type') == 'text'
+           and content[i]['text'].startswith('<t=') and content[i + 1].get('type') == 'image_url'):
+        i += 2
+    return i
+
+
+def context_items(unit):
+    """The unit's context text items (empty for C0)."""
+    if unit['kind'] == 'single':
+        content = unit['messages'][1]['content']
+        return content[frame_pairs(content):-1]
+    return unit['ctx']
+
+
+def system_suffix(unit, c0_unit):
+    """Text the condition appends to the C0 system prompt (the commentary block for C4)."""
+    text = lambda u: u['messages'][0]['content'] if u['kind'] == 'single' else u['chunks'][0]['system']
+    full, base = text(unit), text(c0_unit)
+    if not full.startswith(base):
+        raise ValueError(f'{unit["custom_id"]}: system prompt does not extend the C0 prompt')
+    return full[len(base):]
+
+
 # ---------- immutable input manifest ----------
 
 def build_manifest(c4, c0):
@@ -183,7 +209,7 @@ def build_manifest(c4, c0):
         raise ValueError('build_manifest needs the C4 and C0 units of one window')
     if c4['kind'] == 'single':
         content = c4['messages'][1]['content']
-        spans = [(0.0, float(c4['W']), content[:L.frame_pairs(content)])]
+        spans = [(0.0, float(c4['W']), content[:frame_pairs(content)])]
     else:
         spans = [(ch['a'], ch['b'], ch['frames']) for ch in c4['chunks']]
     parts = []
@@ -194,7 +220,7 @@ def build_manifest(c4, c0):
             t = float(re.fullmatch(r'<t=([0-9.]+) s>', label).group(1))
             frames.append(dict(frame_id=f'part{k}_f{i // 2:03d}', t=t, label=label, url=image['image_url']['url']))
         parts.append(dict(part_id=f'part{k}', a=float(a), b=float(b), frames=frames))
-    lines = [l for item in L.context_items(c4) for l in item['text'].split('\n') if l.strip()]
+    lines = [l for item in context_items(c4) for l in item['text'].split('\n') if l.strip()]
     phase = [l for l in lines if l.startswith('Surgical phase:')]
     zones = {}
     for l in lines:
@@ -205,7 +231,7 @@ def build_manifest(c4, c0):
             zones[m.group(1)] = l
     if len(phase) != 1 or len(phase) + len(zones) != len(lines):
         raise ValueError(f'{c4["qid"]}: C4 context is not one phase line plus per-person zone lines')
-    suffix = L.system_suffix(c4, c0)
+    suffix = system_suffix(c4, c0)
     if not suffix.startswith('\n') or not suffix.strip():
         raise ValueError(f'{c4["qid"]}: C4 system prompt has no commentary block')
     context = {'phase': phase[0], **{f'zone_{p}': zones[p] for p in c4['ids'] if p in zones},

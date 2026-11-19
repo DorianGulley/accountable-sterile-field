@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Side-by-side table of analyze_baseline.py reports, e.g. the baseline and each arm on the same windows.
 
-  python3 scripts/compare_arms.py baseline=results/a-baseline arm-4=results/a-arm-4 arm-1=results/a-arm-1 \
-      arm-1+4=results/a-arm-1+4 --out results/arms-comparison.md
+  python3 scripts/compare_arms.py baseline=results/arms/baseline evidence-c4=results/arms/evidence-c4 \
+      --out results/arms/comparison.md
 
 Each argument is LABEL=DIRECTORY, where DIRECTORY holds by_condition.csv and per_class.csv.
 Descriptive only: no confidence intervals or significance tests (use paired, session-clustered
@@ -58,7 +58,7 @@ def main():
     for item in a.reports:
         label, _, folder = item.partition('=')
         if not label or not folder:
-            raise SystemExit('Use LABEL=DIRECTORY, e.g. arm-4=results/a-arm-4')
+            raise SystemExit('Use LABEL=DIRECTORY, e.g. evidence-c4=results/arms/evidence-c4')
         reports.append((label, Path(folder)))
     rows = table(reports)
     windows = {r['windows'] for r in rows}
