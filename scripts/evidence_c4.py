@@ -489,37 +489,156 @@ def run_stage(stage, messages, max_tokens, schema, invariants, log):
 # ---------- pipeline ----------
 
 def read_jsonl(path):
+    if not path.exists():
+        return []
     rows = []
-    if path.exists():
-        for line in path.read_text().splitlines():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass  # an interrupted last line; that window is redone
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        try:
+            row = strict_json(line)
+            if not isinstance(row, dict):
+                raise ValueError('record is not an object')
+        except ValueError as exc:
+            raise ValueError(f'{path}:{number}: corrupt JSONL record') from exc
+        rows.append(row)
     return rows
 
 
+def durable_write(path, data):
+    with path.open('wb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def recover_jsonl(path):
+    """Quarantine only an interrupted final write; never ignore interior corruption."""
+    if not path.exists():
+        return
+    raw = path.read_bytes()
+    lines = raw.splitlines(keepends=True)
+    bad = []
+    for index, line in enumerate(lines):
+        try:
+            if not isinstance(strict_json(line.decode('utf-8')), dict):
+                raise ValueError('record is not an object')
+        except (ValueError, UnicodeError):
+            bad.append(index)
+    if bad and (bad != [len(lines) - 1] or raw.endswith(b'\n')):
+        raise ValueError(f'{path}: corruption is not an interrupted final write')
+    if not bad and (not raw or raw.endswith(b'\n')):
+        return
+    recovery = path.parent / 'recovery'
+    recovery.mkdir(exist_ok=True)
+    prefix = recovery / f'{path.name}.{time.time_ns()}'
+    durable_write(Path(str(prefix) + '.original'), raw)
+    if bad:
+        durable_write(Path(str(prefix) + '.quarantined'), lines[-1])
+    kept = b''.join(lines[:-1]) if bad else raw
+    temporary = path.with_name(path.name + '.recovery.tmp')
+    durable_write(temporary, kept + (b'\n' if kept and not kept.endswith(b'\n') else b''))
+    temporary.replace(path)
+
+
+def index_rows(rows):
+    indexed = {}
+    for row in rows:
+        if row['qid'] in indexed:
+            raise ValueError(f'duplicate saved qid {row["qid"]}; inspect the output before resuming')
+        indexed[row['qid']] = row
+    return indexed
+
+
 class Runner:
-    def __init__(self, out_dir, extract_tokens=4096, classify_tokens=2048, server_version=None):
+    def __init__(self, out_dir, extract_tokens=4096, classify_tokens=2048, server_version=None,
+                 retry_failed=False, reclassify=False):
         self.out_dir, self.lock = out_dir, threading.Lock()
         self.extract_tokens, self.classify_tokens = extract_tokens, classify_tokens
+        self.retry_failed, self.reclassify = retry_failed, reclassify
         self.paths = {k: out_dir / f for k, f in dict(
             out=f'out_arm-{ARM}.jsonl', evidence='evidence_c4_evidence.jsonl', audit='evidence_c4_audit.jsonl',
             attempts='evidence_c4_attempts.jsonl').items()}
-        self.evidence = {r['qid']: r for r in read_jsonl(self.paths['evidence'])}
-        self.done = {r['qid'] for r in read_jsonl(self.paths['out'])}
+        for path in self.paths.values():
+            recover_jsonl(path)
+        self.evidence = index_rows(read_jsonl(self.paths['evidence']))
+        self.results = index_rows(read_jsonl(self.paths['out']))
+        self.done = {q for q, r in self.results.items() if 'error' not in r and r.get('finish') == 'stop'}
         self.meta = dict(model=os.environ.get('MODEL_ID'), server_version=server_version,
-                         prompt_sha256=PROMPT_HASHES, schema_sha256=SCHEMA_HASH,
+                         prompt_sha256=copy.deepcopy(PROMPT_HASHES), schema_sha256=SCHEMA_HASH,
                          caps=dict(extract=extract_tokens, classify=classify_tokens))
+        common = dict(contract_version=1, model=self.meta['model'], server_version=server_version,
+                      temperature=0.0, seed=2026)
+        self.extract_provenance = dict(common, max_tokens=extract_tokens, schema_sha256=sha(BASE_SCHEMA),
+            prompts={k: PROMPT_HASHES[k] for k in ('extract_system', 'extract_user', 'retry')})
+        template = classification_schema(dict(ids=['PERSON'], context={'CONTEXT': ''}), ['FACT'])
+        self.classify_provenance = dict(common, max_tokens=classify_tokens, schema_sha256=sha(template),
+            prompts={k: PROMPT_HASHES[k] for k in ('classify_system', 'classify_user', 'retry')})
 
     def append(self, key, row):
         with self.lock:
             with self.paths[key].open('a') as f:
                 f.write(json.dumps(row, ensure_ascii=False) + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+
+    def should_process(self, m):
+        """Validate provenance before skipping anything, including successful rows."""
+        check_manifest(m)
+        previous, cached = self.results.get(m['qid']), self.evidence.get(m['qid'])
+        for record in (previous, cached):
+            if record is None:
+                continue
+            if record.get('input_sha256') != m['input_sha256']:
+                raise ValueError(f'{m["qid"]}: saved inputs differ; use a new output directory')
+            if record.get('extraction_provenance') != self.extract_provenance:
+                raise ValueError(f'{m["qid"]}: stale extraction provenance; use a new output directory')
+        if cached:
+            if cached.get('evidence_sha256') != sha(cached['parts']):
+                raise ValueError(f'{m["qid"]}: cached evidence checksum mismatch')
+            if [p['part_id'] for p in cached['parts']] != [p['part_id'] for p in m['parts']]:
+                raise ValueError(f'{m["qid"]}: cached parts do not match the manifest')
+            for saved, part in zip(cached['parts'], m['parts']):
+                obj = {k: saved[k] for k in ('coverage', 'facts')}
+                errors = schema_errors(obj, evidence_schema(m, part))
+                errors += evidence_invariants(m, part)(obj) if not errors else []
+                if (saved['a'], saved['b']) != (part['a'], part['b']) or errors:
+                    raise ValueError(f'{m["qid"]}: cached evidence failed validation: {errors}')
+        if previous and previous.get('classification_provenance') != self.classify_provenance and not self.reclassify:
+            raise ValueError(f'{m["qid"]}: classifier changed; use --reclassify or a new output directory')
+        if previous and m['qid'] in self.done:
+            if not cached:
+                raise ValueError(f'{m["qid"]}: successful result has no evidence cache')
+            predictions = strict_json(previous['text'])
+            schema = inline(classification_schema(m, []))['properties']['predictions']
+            audit = {p: dict(fact_ids=[], context_ids=[], uncertain=True, note='') for p in m['ids']}
+            if schema_errors(predictions, schema) or classification_invariants(m, [])(
+                    dict(predictions=predictions, audit=audit)):
+                raise ValueError(f'{m["qid"]}: saved predictions are invalid')
+        return previous is None or self.reclassify or (m['qid'] not in self.done and self.retry_failed)
+
+    def save_result(self, row):
+        """Keep one scoring row per qid, replacing a prior failure atomically."""
+        with self.lock:
+            replacing = row['qid'] in self.results
+            updated = {**self.results, row['qid']: row}
+            if replacing:
+                temporary = self.paths['out'].with_suffix('.jsonl.tmp')
+                durable_write(temporary, ''.join(json.dumps(r) + '\n' for r in updated.values()).encode())
+                temporary.replace(self.paths['out'])
+            else:
+                with self.paths['out'].open('a') as stream:
+                    stream.write(json.dumps(row) + '\n')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            self.results = updated
+            if 'error' not in row and row['finish'] == 'stop':
+                self.done.add(row['qid'])
+            else:
+                self.done.discard(row['qid'])
 
     def logger(self, m, stage, part_id=None):
+        provenance = self.extract_provenance if stage == 'extract' else self.classify_provenance
         return lambda entry: self.append('attempts', dict(qid=m['qid'], stage=stage, part_id=part_id,
-                                                           input_sha256=m['input_sha256'], **entry))
+                                      input_sha256=m['input_sha256'], provenance=provenance, **entry))
 
     def finish(self, m, stages, text='', error=None, retried=False):
         usage = {k: sum(s.get(k, 0) for s in stages) for k in ('prompt_tokens', 'completion_tokens')}
@@ -528,10 +647,12 @@ class Runner:
                    finish=last.get('finish', 'error') if error is None else 'error', usage=usage,
                    latency=round(sum(s.get('latency', 0) for s in stages), 2),
                    retried=any(s.get('attempts', 1) > 1 for s in stages) or retried,
-                   stages=stages, input_sha256=m['input_sha256'], **self.meta)
+                   stages=stages, input_sha256=m['input_sha256'], **self.meta,
+                   extraction_provenance=self.extract_provenance,
+                   classification_provenance=self.classify_provenance)
         if error:
             row['error'] = error
-        self.append('out', row)
+        self.save_result(row)
 
     def extract(self, m):
         parts, stages = [], []
@@ -543,17 +664,16 @@ class Runner:
             if obj is None:
                 return None, stages
             parts.append(dict(part_id=part['part_id'], a=part['a'], b=part['b'], **obj))
-        record = dict(qid=m['qid'], input_sha256=m['input_sha256'], parts=parts, stages=stages)
+        record = dict(qid=m['qid'], input_sha256=m['input_sha256'], parts=parts, stages=stages,
+                      extraction_provenance=self.extract_provenance, evidence_sha256=sha(parts))
         self.append('evidence', record)
+        self.evidence[m['qid']] = record
         return record, stages
 
     def process(self, m):
-        check_manifest(m)
-        if m['qid'] in self.done:
+        if not self.should_process(m):
             return
         cached = self.evidence.get(m['qid'])
-        if cached and cached['input_sha256'] != m['input_sha256']:
-            raise SystemExit(f'{m["qid"]}: cached evidence belongs to different inputs; use a new output directory')
         record, stages = (cached, list(cached['stages'])) if cached else self.extract(m)
         if record is None:
             failure = stages[-1].get('error')
@@ -568,7 +688,9 @@ class Runner:
             failure = summary.get('error')
             return self.finish(m, stages, error='over_limit' if failure == 'over_limit' else 'classification_failed')
         self.append('audit', dict(qid=m['qid'], predictions=obj['predictions'], audit=obj['audit'],
-                                  input_sha256=m['input_sha256']))
+                                  input_sha256=m['input_sha256'],
+                                  extraction_provenance=self.extract_provenance,
+                                  classification_provenance=self.classify_provenance))
         self.finish(m, stages, text=json.dumps(obj['predictions']))
 
 
@@ -642,8 +764,9 @@ def cmd_run(a):
     if not manifests:
         raise SystemExit('No manifests; run "evidence_c4.py make" first')
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    runner = Runner(a.out_dir, a.extract_max_tokens, a.classify_max_tokens, server_version())
-    todo = [m for m in manifests if m['qid'] not in runner.done][:a.limit]
+    runner = Runner(a.out_dir, a.extract_max_tokens, a.classify_max_tokens, server_version(),
+                    retry_failed=a.retry_failed, reclassify=a.reclassify)
+    todo = [m for m in manifests if runner.should_process(m)][:a.limit]
     print(f'evidence-c4: {len(runner.done)} done, {len(todo)} to do', flush=True)
     t0, n = time.time(), [0]
 
@@ -668,6 +791,8 @@ def main():
     rn.add_argument('--out-dir', type=Path, required=True); rn.add_argument('--workers', type=int, default=2)
     rn.add_argument('--limit', type=int); rn.add_argument('--extract-max-tokens', type=int, default=4096)
     rn.add_argument('--classify-max-tokens', type=int, default=2048)
+    rn.add_argument('--retry-failed', action='store_true', help='Retry failed units, reusing valid extraction evidence')
+    rn.add_argument('--reclassify', action='store_true', help='Reclassify all selected units from compatible cached evidence')
     a = ap.parse_args()
     {'make': cmd_make, 'smoke': cmd_smoke, 'run': cmd_run}[a.cmd](a)
 

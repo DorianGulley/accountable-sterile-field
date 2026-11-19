@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:accountable-sterile-field:c4-evidence:v1",
+  "title": "C4 evidence extraction response",
+  "description": "Structural schema template. Specialize coverage to exact person IDs before constrained generation; apply the semantic checks in the handoff. Metadata and source catalogs are supplied by the pipeline, not generated.",
+  "type": "object",
+  "properties": {
+    "coverage": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "checked": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "zone_identity",
+                "person_zone",
+                "proximity",
+                "orientation",
+                "contact",
+                "entry",
+                "passing"
+              ]
+            },
+            "minItems": 7,
+            "maxItems": 7,
+            "uniqueItems": true
+          },
+          "unresolved": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "zone_identity",
+                "person_zone",
+                "proximity",
+                "orientation",
+                "contact",
+                "entry",
+                "passing"
+              ]
+            },
+            "uniqueItems": true
+          },
+          "frame_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "checked",
+          "unresolved",
+          "frame_ids"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "fact_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "person": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "zone",
+              "person"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "predicate": {
+            "type": "string",
+            "enum": [
+              "target_zone_is_sterile",
+              "person_in_unsterile_zone",
+              "within_one_foot",
+              "back_faces_zone",
+              "contact",
+              "enters_zone",
+              "passing",
+              "front_faces_other_back"
+            ]
+          },
+          "value": {
+            "type": "string",
+            "enum": [
+              "T",
+              "F",
+              "U"
+            ]
+          },
+          "start_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "visual",
+              "context",
+              "mixed"
+            ]
+          },
+          "frame_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "context_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "fact_id",
+          "person",
+          "target_type",
+          "target",
+          "predicate",
+          "value",
+          "start_s",
+          "end_s",
+          "source",
+          "frame_ids",
+          "context_ids",
+          "note"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "coverage",
+    "facts"
+  ],
+  "additionalProperties": false
+}

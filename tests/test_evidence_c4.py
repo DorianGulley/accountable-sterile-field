@@ -289,11 +289,163 @@ class PipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = run(ms, broken, Path(d))
             self.assertEqual(out['out'][0]['error'], 'classification_failed')
-            Path(d, 'out_arm-evidence-c4.jsonl').unlink()             # e.g. the reviewer clears failed rows
             fixed = FakeServer(ms)
-            out = run(ms, fixed, Path(d))
+            out = run(ms, fixed, Path(d), retry_failed=True)
             self.assertEqual(len(fixed.calls), 1)                     # classification only
             self.assertNotIn('error', out['out'][0])
+            self.assertEqual(len(out['out']), 1)                     # failed scoring row replaced
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_failed_rows_need_explicit_retry_and_successes_are_skipped(self):
+        ms = [manifest()]
+        broken = FakeServer(ms, classify=lambda *args: dict(error='transport_error', detail='down', latency=0))
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            run(ms, broken, directory)
+            fixed = FakeServer(ms)
+            out = run(ms, fixed, directory)
+            self.assertEqual(fixed.calls, [])
+            self.assertEqual(out['out'][0]['error'], 'classification_failed')
+            out = run(ms, fixed, directory, retry_failed=True)
+            self.assertEqual(len(fixed.calls), 1)
+            self.assertEqual(len(out['out']), 1)
+            self.assertNotIn('error', out['out'][0])
+            self.assertEqual(len(out['attempts']), 3)  # failed attempt remains in history
+            again = FakeServer(ms)
+            run(ms, again, directory, retry_failed=True)
+            self.assertEqual(again.calls, [])
+
+    def test_extraction_failure_retries_extraction_and_keeps_one_scoring_row(self):
+        ms = [manifest()]
+        broken = FakeServer(ms, extract=lambda *args: reply('{}'))
+        with tempfile.TemporaryDirectory() as d:
+            out = run(ms, broken, Path(d))
+            self.assertEqual(out['out'][0]['error'], 'extraction_failed')
+            fixed = FakeServer(ms)
+            out = run(ms, fixed, Path(d), retry_failed=True)
+            self.assertEqual(len(fixed.calls), 2)
+            self.assertEqual(len(out['out']), 1)
+            self.assertNotIn('error', out['out'][0])
+
+    def test_changed_inputs_are_rejected_even_for_completed_units(self):
+        m = manifest()
+        with tempfile.TemporaryDirectory() as d:
+            run([m], FakeServer([m]), Path(d))
+            changed = copy.deepcopy(m)
+            changed['context']['commentary'] = 'Different input'
+            changed['input_sha256'] = E.sha({k: v for k, v in changed.items() if k != 'input_sha256'})
+            fake = FakeServer([changed])
+            with self.assertRaisesRegex(ValueError, 'saved inputs differ'):
+                run([changed], fake, Path(d))
+            self.assertEqual(fake.calls, [])
+
+    def test_stale_extraction_prompt_schema_model_and_settings_are_rejected(self):
+        from unittest.mock import patch
+        m = manifest()
+        with tempfile.TemporaryDirectory() as d:
+            run([m], FakeServer([m]), Path(d))
+            hashes = dict(E.PROMPT_HASHES, extract_system='changed')
+            cases = [(patch.object(E, 'PROMPT_HASHES', hashes), {}),
+                     (patch.dict(E.BASE_SCHEMA, title='changed schema'), {}),
+                     (patch.dict(E.os.environ, MODEL_ID='another-model'), {}),
+                     (patch.dict(E.os.environ, {}), {'extract_tokens': 2048}),
+                     (patch.dict(E.os.environ, {}), {'server_version': 'different'})]
+            for change, kwargs in cases:
+                with change, self.assertRaisesRegex(ValueError, 'stale extraction provenance'):
+                    run([m], FakeServer([m]), Path(d), **kwargs)
+
+    def test_reclassification_reuses_evidence_and_retains_original_extraction_provenance(self):
+        from unittest.mock import patch
+        m = manifest()
+        with tempfile.TemporaryDirectory() as d:
+            first = run([m], FakeServer([m]), Path(d))
+            hashes = dict(E.PROMPT_HASHES, classify_system='changed')
+            with patch.object(E, 'PROMPT_HASHES', hashes):
+                fake = FakeServer([m])
+                with self.assertRaisesRegex(ValueError, 'classifier changed'):
+                    run([m], fake, Path(d))
+                self.assertEqual(fake.calls, [])
+                out = run([m], fake, Path(d), reclassify=True)
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual(len(out['out']), 1)
+            self.assertEqual(out['evidence'], first['evidence'])
+            self.assertEqual(out['out'][0]['extraction_provenance'], first['out'][0]['extraction_provenance'])
+            self.assertEqual(out['out'][0]['classification_provenance']['prompts']['classify_system'], 'changed')
+            self.assertEqual(len(out['audit']), 2)
+
+    def test_cached_evidence_is_checked_for_checksum_and_semantic_validity(self):
+        m = manifest()
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            out = run([m], FakeServer([m]), directory)
+            path = directory / 'evidence_c4_evidence.jsonl'
+            record = out['evidence'][0]
+            record['parts'][0]['facts'][0]['start_s'] = -5
+            path.write_text(json.dumps(record) + '\n')
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                run([m], FakeServer([m]), directory)
+            record['evidence_sha256'] = E.sha(record['parts'])
+            path.write_text(json.dumps(record) + '\n')
+            with self.assertRaisesRegex(ValueError, 'cached evidence failed validation'):
+                run([m], FakeServer([m]), directory)
+
+    def test_legacy_cache_without_provenance_is_rejected(self):
+        m = manifest()
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            out = run([m], FakeServer([m]), directory)
+            record = out['evidence'][0]
+            record.pop('extraction_provenance')
+            (directory / 'evidence_c4_evidence.jsonl').write_text(json.dumps(record) + '\n')
+            with self.assertRaisesRegex(ValueError, 'stale extraction provenance'):
+                run([m], FakeServer([m]), directory)
+
+    def test_interrupted_tail_is_quarantined_before_append(self):
+        m = manifest()
+        for name in ('out_arm-evidence-c4.jsonl', 'evidence_c4_evidence.jsonl',
+                     'evidence_c4_audit.jsonl', 'evidence_c4_attempts.jsonl'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                directory = Path(d)
+                (directory / name).write_bytes(b'{"qid":"interrupted')
+                out = run([m], FakeServer([m]), directory)
+                self.assertEqual(len(out['out']), 1)
+                self.assertNotIn('error', out['out'][0])
+                backup = list((directory / 'recovery').glob('*.original'))
+                self.assertEqual(len(backup), 1)
+                self.assertEqual(backup[0].read_bytes(), b'{"qid":"interrupted')
+                self.assertEqual(len(list((directory / 'recovery').glob('*.quarantined'))), 1)
+
+    def test_missing_newline_preserves_valid_row_and_corruption_stops_recovery(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'rows.jsonl'
+            p.write_text('{"qid":"q1"}')
+            E.recover_jsonl(p)
+            self.assertEqual(E.read_jsonl(p), [{'qid': 'q1'}])
+            self.assertTrue(p.read_bytes().endswith(b'\n'))
+            E.recover_jsonl(p)
+            self.assertEqual(len(list((p.parent / 'recovery').glob('*.original'))), 1)
+            for raw in (b'{broken}\n{"qid":"q2"}\n', b'{broken}\n', b'{"qid":"q1","qid":"q2"}\n'):
+                p.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    E.recover_jsonl(p)
+                self.assertEqual(p.read_bytes(), raw)
+                with self.assertRaises(ValueError):
+                    E.read_jsonl(p)
+
+    def test_duplicate_scoring_rows_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'out_arm-evidence-c4.jsonl')
+            p.write_text('{"qid":"q1"}\n{"qid":"q1"}\n')
+            with self.assertRaisesRegex(ValueError, 'duplicate saved qid'):
+                E.Runner(Path(d))
+
+    def test_evidence_string_limits_match_original_contract(self):
+        m = manifest(); part = m['parts'][0]
+        for field, length in (('note', 161), ('target', 101)):
+            obj = good_evidence(m, part)
+            obj['facts'][0][field] = 'x' * length
+            self.assertTrue(E.schema_errors(obj, E.evidence_schema(m, part)))
 
 
 class MakeTests(unittest.TestCase):
