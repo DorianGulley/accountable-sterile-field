@@ -21,7 +21,7 @@
       "additionalProperties": false,
       "required": ["checked", "unresolved", "frame_ids"],
       "properties": {
-        "checked": {"type": "array", "items": {"$ref": "#/$defs/domain"}, "uniqueItems": true},
+        "checked": {"type": "array", "items": {"$ref": "#/$defs/domain"}, "minItems": 7, "maxItems": 7, "uniqueItems": true},
         "unresolved": {"type": "array", "items": {"$ref": "#/$defs/domain"}, "uniqueItems": true},
         "frame_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true}
       }
@@ -35,7 +35,7 @@
         "fact_id": {"type": "string", "minLength": 1},
         "person": {"type": "string"},
         "target_type": {"enum": ["zone", "person"]},
-        "target": {"type": "string", "minLength": 1},
+        "target": {"type": "string", "minLength": 1, "maxLength": 100},
         "predicate": {
           "enum": ["target_zone_is_sterile", "person_in_unsterile_zone", "within_one_foot", "back_faces_zone",
                    "contact", "enters_zone", "passing", "front_faces_other_back"]
@@ -46,7 +46,7 @@
         "source": {"enum": ["visual", "context", "mixed"]},
         "frame_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
         "context_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
-        "note": {"type": "string"}
+        "note": {"type": "string", "maxLength": 160}
       }
     }
   }

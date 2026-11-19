@@ -102,6 +102,45 @@ installs `jsonschema`, builds immutable per-window manifests, reports estimated 
 parts in `arms/evidence_c4_make.json`, and runs a structured-output smoke test before any long work.
 Failed and over-limit units carry an `error` and are scored as invalid, never as E.
 
+For the agreed Strategy 2 experiment, use **`ARMS = ["evidence-c4"]`**, not `['1']`.
+The local working notebook is `notebooks/qwen_evidence_c4.ipynb`: it selects C4 and
+development sessions, has a new run ID, and remains in preview mode. Researcher
+working notebooks are ignored by Git. The reusable template keeps its baseline default.
+
+#### Recovery and cached evidence
+
+Successful matching units are skipped on resume. Failed units remain in the scoring
+file as invalid until explicitly retried. The notebook's evidence-c4 invocation
+passes `--retry-failed`, so relaunching an interrupted run retries failures and
+unfinished units while retaining successes. To do this directly with an already
+running server:
+
+```bash
+MODEL_ID=Qwen/Qwen3-VL-8B-Instruct python scripts/evidence_c4.py run \
+  --arms-dir /data/runs/<RUN_ID>/arms --out-dir /data/runs/<RUN_ID> --retry-failed
+```
+
+If classification failed after extraction succeeded, only classification is repeated.
+A retry atomically replaces the prior scoring row; there is always one current row
+per window. Attempts and classifier audits retain their history. Before writing,
+the runner quarantines an interrupted final JSONL write under `recovery/` and saves
+the original bytes. Interior corruption and duplicate scoring/cache rows stop recovery.
+
+Caches record input, extraction prompt/schema, model/server identity, decoding settings,
+and an evidence checksum. Cached evidence is validated again before reuse. Changed
+inputs or extraction settings require a new output directory; older caches without
+provenance are rejected. Nothing is silently relabeled as E or credited to new prompts.
+
+To change only the classifier prompt or output cap, use `--reclassify` in the same
+directory. Compatible extraction evidence is reused, while predictions and classifier
+provenance are updated. Extraction provenance remains unchanged. Do not use this flag
+to bypass a changed extraction configuration. Evidence is cached after a full window's
+extraction succeeds; saving individual completed parts is not implemented yet.
+
+The estimated context-size warning remains unresolved for longer clips. These recovery
+changes do not establish that the default token caps fit the server or that accuracy
+improves; check actual token capacity before a paid pilot.
+
 Score against the original C4 on identical windows, and look at 32 s windows separately:
 
 ```bash
