@@ -579,13 +579,14 @@ class FirstPilotRegressionTests(unittest.TestCase):
                     return dict(text='{"answer":"constrained"}', finish='stop', usage={}, latency=0)
                 if schema.get('required') == ['a', 'b']:
                     obj = {'a': 'x', 'b': [1, 1]}
-                    return dict(text=json.dumps(obj, indent=2) if pretty else json.dumps(obj, separators=(',', ':')),
-                                finish='stop', usage={}, latency=0)
+                    text = {'indented': json.dumps(obj, indent=2), 'compact': json.dumps(obj, separators=(',', ':')),
+                            'one-line': json.dumps(obj), 'extra-spaces': '{"a":  "x", "b": [1,1]}'}[pretty]
+                    return dict(text=text, finish='stop', usage={}, latency=0)
                 return dict(text='{}', finish='length', usage={}, latency=0)
             return call
         with tempfile.TemporaryDirectory() as d:
             args = type('A', (), dict(arms_dir=Path(d)))
-            for pretty, code in ((False, 0), (True, 1)):
+            for pretty, code in (('compact', 0), ('one-line', 0), ('indented', 1), ('extra-spaces', 1)):
                 old = E.CALL; E.CALL = server(pretty)
                 try:
                     with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as done:

@@ -813,7 +813,9 @@ def cmd_smoke(a):
             'properties': {'a': {'enum': ['x']}, 'b': {'type': 'array', 'items': {'enum': [1]}, 'minItems': 2,
                                                          'maxItems': 2}}}
     res = CALL([{'role': 'user', 'content': 'Return a JSON object with keys a and b, nicely indented.'}], 40, pair)
-    compact_ok = res.get('text', '') == '{"a":"x","b":[1,1]}'
+    # vLLM's disable_any_whitespace forbids line breaks and free spacing; it may keep one space after ':'
+    # and ',' (Python's default separators), which is a small fixed cost. Indented JSON fails.
+    compact_ok = res.get('text', '') in ('{"a":"x","b":[1,1]}', '{"a": "x", "b": [1, 1]}')
     print('compact JSON enforced:', compact_ok, repr(res.get('text', ''))[:120], res.get('detail', '')[:200])
     ok &= compact_ok
     manifests = read_jsonl(a.arms_dir / 'evidence_c4_manifests.jsonl')
