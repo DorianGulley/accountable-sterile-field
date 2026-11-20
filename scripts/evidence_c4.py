@@ -35,13 +35,14 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 
 ARM = 'evidence-c4'
+MAX_COVERAGE_FRAMES = 3        # coverage cites representative frames, not every frame
 DOMAINS = ('zone_identity', 'person_zone', 'proximity', 'orientation', 'contact', 'entry', 'passing')
 ZONE_PREDICATES = ('target_zone_is_sterile', 'person_in_unsterile_zone', 'back_faces_zone', 'contact', 'enters_zone')
 PERSON_PREDICATES = ('passing', 'front_faces_other_back')
 EITHER_PREDICATES = ('within_one_foot',)
 MAX_MODEL_LEN = 15000          # start_server.sh --max-model-len
 IMAGE_TOKENS = 144             # 512x288 frame (kit README)
-CHARS_PER_TOKEN = 3.0          # deliberately pessimistic for JSON-heavy text; only for the offline estimate
+CHARS_PER_TOKEN = 3.8          # calibrated on pilot-evidence-c4-004 (8 s parts: ~10,900 real vs 12,365 at 3.0)
 
 # ---- exact prompts from the handoff (line breaks as given) ----
 EXTRACT_SYSTEM = """You extract observable facts from operating-room frames. Do not assign
@@ -163,9 +164,16 @@ def compact(obj):
 
 
 BASE_SCHEMA = json.loads((HERE / 'c4_evidence.schema.json').read_text())
+# Behavior changes after the first pilot that the prompt texts do not show; hashed so caches made under
+# other rules are never reused.
+EXTRACT_RULES = ('pilot-2: coverage cites <=3 frames and a fact <=4; a person without facts must list unresolved '
+                 'domains; a cut-off answer is told to be shorter, not emptier; server JSON is compact')
+CLASSIFY_VIEW = ('pilot-2: frame catalog as {frame_id: t}; evidence without the always-complete checked lists, '
+                 'empty citation lists or empty notes')
 PROMPT_HASHES = {name: sha(text)[:16] for name, text in dict(
     extract_system=EXTRACT_SYSTEM, extract_user=EXTRACT_USER_HEAD + '\x00' + EXTRACT_USER_TAIL,
-    classify_system=CLASSIFY_SYSTEM, classify_user=CLASSIFY_USER, retry=RETRY).items()}
+    classify_system=CLASSIFY_SYSTEM, classify_user=CLASSIFY_USER, retry=RETRY,
+    extract_rules=EXTRACT_RULES, classify_view=CLASSIFY_VIEW).items()}
 SCHEMA_HASH = sha(BASE_SCHEMA)[:16]
 
 
@@ -337,7 +345,9 @@ def schema_errors(obj, schema):
 def response_check(text, finish, schema, invariants):
     """(parsed or None, errors). Errors are short strings for the retry message and the logs."""
     if finish != 'stop':
-        return None, [f'finish_reason was {finish!r}, so the response is incomplete']
+        return None, [f'finish_reason was {finish!r}: the response was cut off at the output limit. '
+                      'Make it shorter by citing fewer frame IDs and writing shorter notes, '
+                      'not by leaving out facts or unresolved domains']
     try:
         obj = strict_json(text)
     except ValueError as e:
@@ -362,6 +372,14 @@ def evidence_invariants(m, part):
                 errors.append(f'coverage/{p}/unresolved repeats a domain')
             if not c['frame_ids'] or len(set(c['frame_ids'])) != len(c['frame_ids']):
                 errors.append(f'coverage/{p}/frame_ids must cite at least one current-part frame, without repeats')
+            if len(c['frame_ids']) > MAX_COVERAGE_FRAMES:
+                errors.append(f'coverage/{p}/frame_ids must cite at most {MAX_COVERAGE_FRAMES} frames')
+        # Coverage alone is not evidence: a person with no facts must list what remains unresolved.
+        with_facts = {f['person'] for f in obj['facts']}
+        for p in m['ids']:
+            if p not in with_facts and not obj['coverage'][p]['unresolved']:
+                errors.append(f'{p}: no facts and no unresolved domains; record at least one fact for this person '
+                              '(T, F or U, negative evidence included) or list the domains that remain unresolved')
         seen = set()
         for i, f in enumerate(obj['facts']):
             where = f'facts/{i} ({f["fact_id"]})'
@@ -430,11 +448,26 @@ def namespaced_evidence(parts):
                  facts=[{**f, 'fact_id': f'{p["part_id"]}:{f["fact_id"]}'} for f in p['facts']]) for p in parts]
 
 
+def classifier_view(evidence):
+    """Lossless slimming of validated evidence for the classifier: every coverage entry has passed the
+    all-seven-domains check, so `checked` is omitted; empty citation lists and empty notes are omitted.
+    Fact IDs are unchanged, so audit references still resolve."""
+    out = []
+    for part in evidence:
+        coverage = {p: {k: v for k, v in c.items() if k != 'checked'} for p, c in part['coverage'].items()}
+        facts = [{k: v for k, v in f.items() if not (k in ('frame_ids', 'context_ids', 'note') and not v)}
+                 for f in part['facts']]
+        out.append(dict(part, coverage=coverage, facts=facts))
+    return out
+
+
 def classification_messages(m, evidence, schema):
-    catalog = [dict(frame_id=f['frame_id'], part_id=p['part_id'], t=f['t']) for p in m['parts'] for f in p['frames']]
+    # Compact form {frame_id: t}; the part is the frame ID prefix. Same information, about a third of the tokens.
+    catalog = {f['frame_id']: f['t'] for p in m['parts'] for f in p['frames']}
     user = CLASSIFY_USER.format(qid=m['qid'], W=num(m['W']), ids_json=compact(m['ids']),
                                 frame_catalog_json=compact(catalog), context_catalog_json=compact(m['context']),
-                                validated_evidence_json=compact(evidence), classification_schema_json=compact(schema))
+                                validated_evidence_json=compact(classifier_view(evidence)),
+                                classification_schema_json=compact(schema))
     return [{'role': 'system', 'content': CLASSIFY_SYSTEM}, {'role': 'user', 'content': [{'type': 'text', 'text': user}]}]
 
 
@@ -594,10 +627,10 @@ class Runner:
         common = dict(contract_version=1, model=self.meta['model'], server_version=server_version,
                       temperature=0.0, seed=2026)
         self.extract_provenance = dict(common, max_tokens=extract_tokens, schema_sha256=sha(BASE_SCHEMA),
-            prompts={k: PROMPT_HASHES[k] for k in ('extract_system', 'extract_user', 'retry')})
+            prompts={k: PROMPT_HASHES[k] for k in ('extract_system', 'extract_user', 'retry', 'extract_rules')})
         template = classification_schema(dict(ids=['PERSON'], context={'CONTEXT': ''}), ['FACT'])
         self.classify_provenance = dict(common, max_tokens=classify_tokens, schema_sha256=sha(template),
-            prompts={k: PROMPT_HASHES[k] for k in ('classify_system', 'classify_user', 'retry')})
+            prompts={k: PROMPT_HASHES[k] for k in ('classify_system', 'classify_user', 'retry', 'classify_view')})
 
     def append(self, key, row):
         with self.lock:
@@ -755,7 +788,9 @@ def cmd_make(a):
                   extract_max_tokens=a.extract_max_tokens, max_model_len=MAX_MODEL_LEN,
                   extraction_estimate={k: dict(parts=v[0], parts_likely_over_limit=v[1], largest_prompt_estimate=v[2])
                                        for k, v in sorted(over.items())},
-                  note='Estimates use 144 tokens per image and 3 characters per text token; the server decides.')
+                  note='Estimates use 144 tokens per image and 3.8 characters per text token; the server decides. '
+                       'vLLM shortens the output allowance to fit the 15,000-token context, so a part counted '
+                       'here gets less than the full output cap rather than being rejected.')
     (a.out / 'evidence_c4_make.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report['extraction_estimate']))
 
@@ -772,6 +807,15 @@ def cmd_smoke(a):
         enforced = False
     print('structured outputs enforced:', enforced, res.get('error', ''), res.get('detail', '')[:200])
     ok &= enforced
+    # The server must run with compact JSON (start_server_evidence_c4.sh); pretty-printing used ~40% of the
+    # output budget in the first pilot.
+    pair = {'type': 'object', 'additionalProperties': False, 'required': ['a', 'b'],
+            'properties': {'a': {'enum': ['x']}, 'b': {'type': 'array', 'items': {'enum': [1]}, 'minItems': 2,
+                                                         'maxItems': 2}}}
+    res = CALL([{'role': 'user', 'content': 'Return a JSON object with keys a and b, nicely indented.'}], 40, pair)
+    compact_ok = res.get('text', '') == '{"a":"x","b":[1,1]}'
+    print('compact JSON enforced:', compact_ok, repr(res.get('text', ''))[:120], res.get('detail', '')[:200])
+    ok &= compact_ok
     manifests = read_jsonl(a.arms_dir / 'evidence_c4_manifests.jsonl')
     if manifests:
         m = manifests[0]; part = m['parts'][0]

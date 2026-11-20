@@ -187,7 +187,7 @@ class ParsingAndSchemaTests(unittest.TestCase):
         self.assertEqual(E.strict_json('  {"a": 1.5}\n'), {'a': 1.5})
 
     def test_truncation_and_schema_violations(self):
-        self.assertIn('incomplete', self.outcome(good_evidence(self.m, self.part), 'length')[1][0])
+        self.assertIn('cut off', self.outcome(good_evidence(self.m, self.part), 'length')[1][0])
         cases = []
         x = good_evidence(self.m, self.part); x['extra'] = 1; cases.append(x)
         x = good_evidence(self.m, self.part); del x['coverage']['P1']; cases.append(x)
@@ -501,6 +501,100 @@ class MakeTests(unittest.TestCase):
             self.assertEqual(len(E.read_jsonl(d / 'arms/evidence_c4_manifests.jsonl')), 2)
 
 
+class FirstPilotRegressionTests(unittest.TestCase):
+    """pilot-evidence-c4-004: pretty-printed JSON, every frame listed in coverage, then empty facts on retry."""
+    def setUp(self):
+        self.m = manifest('q1', 3); self.part = self.m['parts'][0]
+        self.schema = E.evidence_schema(self.m, self.part); self.check = E.evidence_invariants(self.m, self.part)
+
+    def outcome(self, obj):
+        return E.response_check(json.dumps(obj, indent=2), 'stop', self.schema, self.check)
+
+    def test_the_pilots_empty_answer_is_rejected(self):
+        frames = [f['frame_id'] for f in self.part['frames']]
+        pilot = {'coverage': {p: {'checked': list(E.DOMAINS), 'unresolved': [], 'frame_ids': frames}
+                              for p in self.m['ids']}, 'facts': []}
+        parsed, errors = self.outcome(pilot)
+        self.assertIsNone(parsed)
+        self.assertTrue(any('maxItems' in e or 'is too long' in e or 'at most 3' in e for e in errors), errors)
+        pilot['coverage'] = {p: dict(c, frame_ids=frames[:2]) for p, c in pilot['coverage'].items()}
+        parsed, errors = self.outcome(pilot)
+        self.assertIsNone(parsed)
+        self.assertTrue(all('no facts and no unresolved domains' in e for e in errors), errors)
+        self.assertEqual(len(errors), len(self.m['ids']))
+
+    def test_no_facts_is_allowed_only_with_unresolved_domains(self):
+        obj = good_evidence(self.m, self.part)
+        obj['facts'] = []; obj['coverage']['P1']['unresolved'] = ['orientation']
+        self.assertEqual(self.check(obj), [])
+        obj['coverage']['P1']['unresolved'] = []
+        self.assertTrue(self.check(obj))
+        obj = good_evidence(self.m, self.part)
+        for c in obj['coverage'].values():
+            c['unresolved'] = []
+        self.assertEqual(self.check(obj), [])  # every person has at least one fact
+
+    def test_frame_citation_caps(self):
+        frames = [f['frame_id'] for f in self.part['frames']]
+        obj = good_evidence(self.m, self.part); obj['coverage']['P1']['frame_ids'] = frames[:4]
+        self.assertIsNone(self.outcome(obj)[0])
+        obj = good_evidence(self.m, self.part)
+        obj['facts'][0].update(start_s=self.part['a'], end_s=self.part['b'], frame_ids=frames[:5])
+        self.assertIsNone(self.outcome(obj)[0])
+        obj['facts'][0]['frame_ids'] = frames[:4]
+        self.assertIsNotNone(self.outcome(obj)[0])
+        gen = json.dumps(E.inline(self.schema))
+        self.assertIn('"maxItems": 3', gen); self.assertIn('"maxItems": 4', gen)
+
+    def test_cut_off_retry_message_asks_for_shorter_not_emptier(self):
+        errors = E.response_check('{"coverage": {', 'length', self.schema, self.check)[1]
+        self.assertIn('not by leaving out facts', errors[0])
+
+    def test_frame_catalog_is_compact_and_complete(self):
+        m = manifest('q2', 32)
+        msgs = E.classification_messages(m, [], E.classification_schema(m, []))
+        text = msgs[1]['content'][0]['text']
+        line = next(l for l in text.splitlines() if l.startswith('Frame catalog without image URLs: '))
+        catalog = json.loads(line.split(': ', 1)[1])
+        self.assertEqual(len(catalog), 160); self.assertEqual(catalog['part4_f039'], 31.8)
+        self.assertNotIn('part_id', line)
+
+    def test_classifier_view_is_lossless(self):
+        record = [dict(part_id='part1', a=0.0, b=3.0, **good_evidence(self.m, self.part))]
+        evidence = E.namespaced_evidence(record)
+        view = E.classifier_view(evidence)
+        self.assertNotIn('checked', json.dumps(view))
+        self.assertEqual([f['fact_id'] for f in view[0]['facts']], [f['fact_id'] for f in evidence[0]['facts']])
+        for full, slim in zip(evidence[0]['facts'], view[0]['facts']):
+            self.assertEqual({k: v for k, v in full.items() if v not in ([], '')}, slim)
+        self.assertEqual(view[0]['coverage']['P1'], {'unresolved': ['contact'], 'frame_ids': self.part['frames'][0:1] and
+                                                     [self.part['frames'][0]['frame_id']]})
+        self.assertIn('extract_rules', E.PROMPT_HASHES); self.assertIn('classify_view', E.PROMPT_HASHES)
+
+    def test_smoke_requires_compact_json(self):
+        import contextlib, io
+        def server(pretty):
+            def call(messages, max_tokens, schema):
+                if schema.get('required') == ['answer']:
+                    return dict(text='{"answer":"constrained"}', finish='stop', usage={}, latency=0)
+                if schema.get('required') == ['a', 'b']:
+                    obj = {'a': 'x', 'b': [1, 1]}
+                    return dict(text=json.dumps(obj, indent=2) if pretty else json.dumps(obj, separators=(',', ':')),
+                                finish='stop', usage={}, latency=0)
+                return dict(text='{}', finish='length', usage={}, latency=0)
+            return call
+        with tempfile.TemporaryDirectory() as d:
+            args = type('A', (), dict(arms_dir=Path(d)))
+            for pretty, code in ((False, 0), (True, 1)):
+                old = E.CALL; E.CALL = server(pretty)
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as done:
+                        E.cmd_smoke(args)
+                finally:
+                    E.CALL = old
+                self.assertEqual(done.exception.code, code)
+
+
 class NotebookTests(unittest.TestCase):
     """Preview-mode checks of the template's idea-1 settings; nothing is executed in the cloud."""
     def setUp(self):
@@ -534,12 +628,38 @@ class NotebookTests(unittest.TestCase):
         ok = dict(ARMS=['evidence-c4'], ARMS_SCRIPTS_DIR=str(ROOT / 'scripts'))
         ns = self.plan(**ok)
         self.assertEqual(ns['config']['arms'], ['evidence-c4'])
-        self.assertEqual({p.name for p in ns['arm_scripts']}, {'evidence_c4.py', 'c4_evidence.schema.json'})
+        self.assertEqual({p.name for p in ns['arm_scripts']},
+                         {'evidence_c4.py', 'c4_evidence.schema.json', 'start_server_evidence_c4.sh'})
         self.assertGreater(ns['arm_hours'], 0)
         for bad in [dict(ARMS=['4']), dict(ARMS=['1']), dict(ARMS=['1+4']), dict(ARMS='evidence-c4'),
                     dict(ARM_SPLIT='train'), dict(DEV_SESSIONS=0), dict(ARMS_SCRIPTS_DIR='/nonexistent')]:
             with self.assertRaises(ValueError, msg=bad):
                 self.plan(**{**ok, **bad})
+
+    def test_vm_user_and_compact_server_launch(self):
+        import os
+        old = {k: os.environ.get(k) for k in ('USER', 'LOGNAME')}
+        try:
+            self.plan(VM_USER='miles')
+            self.assertEqual((os.environ['USER'], os.environ['LOGNAME']), ('miles', 'miles'))
+            for bad in ('Miles', 'a b', 5):
+                with self.assertRaises(ValueError):
+                    self.plan(VM_USER=bad)
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        ns = self.plan(ARMS=['evidence-c4'], ARMS_SCRIPTS_DIR=str(ROOT / 'scripts'))
+        self.assertIn('disable_any_whitespace', ns['config']['server'])
+        launcher = next(s for s in self.code if s.startswith('REMOTE_WORKER ='))
+        self.assertIn('bash arm_scripts/start_server_evidence_c4.sh', launcher)
+        self.assertIn('bash kit/vm/start_server.sh qwen', launcher)  # baseline runs keep the kit's server
+        script = (ROOT / 'scripts/start_server_evidence_c4.sh').read_text()
+        kit_flags = ("--dtype bfloat16 --max-model-len 15000 --max-num-seqs 2 --gpu-memory-utilization 0.97",
+                     "--enforce-eager --limit-mm-per-prompt '{\"image\": 48, \"video\": 0}' "
+                     "--allowed-local-media-path /data --port 8000")
+        for flags in kit_flags:
+            self.assertIn(flags, script)
+        self.assertIn('\'{"backend": "xgrammar", "disable_any_whitespace": true}\'', script)
 
     def test_worker_runs_only_evidence_c4_with_smoke_test_and_retry(self):
         worker = self.worker()

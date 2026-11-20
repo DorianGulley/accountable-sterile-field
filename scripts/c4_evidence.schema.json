@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "C4 evidence-first extraction record (one part)",
-  "description": "Structural contract from c4_evidence_first_handoff.md. evidence_c4.py specializes coverage to the part's person IDs and restricts person, frame and context references to the current catalogs. Cross-field invariants are checked in code.",
+  "description": "Structural contract from c4_evidence_first_handoff.md. evidence_c4.py specializes coverage to the part's person IDs and restricts person, frame and context references to the current catalogs. Cross-field invariants are checked in code. After the first pilot, coverage cites at most 3 representative frames per person and a fact at most 4, because full frame lists used up the output budget.",
   "type": "object",
   "additionalProperties": false,
   "required": ["coverage", "facts"],
@@ -23,7 +23,7 @@
       "properties": {
         "checked": {"type": "array", "items": {"$ref": "#/$defs/domain"}, "minItems": 7, "maxItems": 7, "uniqueItems": true},
         "unresolved": {"type": "array", "items": {"$ref": "#/$defs/domain"}, "uniqueItems": true},
-        "frame_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true}
+        "frame_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3, "uniqueItems": true}
       }
     },
     "fact": {
@@ -44,7 +44,7 @@
         "start_s": {"type": "number"},
         "end_s": {"type": "number"},
         "source": {"enum": ["visual", "context", "mixed"]},
-        "frame_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "frame_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 4, "uniqueItems": true},
         "context_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
         "note": {"type": "string", "maxLength": 160}
       }

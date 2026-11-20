@@ -76,6 +76,30 @@ The local working notebook is `notebooks/qwen_evidence_c4.ipynb`: it selects C4 
 development sessions, has a new run ID, and remains in preview mode. Researcher
 working notebooks are ignored by Git. The reusable template keeps its baseline default.
 
+### Changes after the first pilot (pilot-evidence-c4-004)
+
+The first 16-window dev pilot ran end to end but recorded zero facts: the model pretty-printed its JSON
+(about 40% whitespace), listed every frame ID for every person in `coverage`, ran out of output room,
+and on retry returned an empty `facts` list, which passed validation. Changes:
+
+- **Compact JSON on the server.** Idea-1 runs start vLLM with
+  [`scripts/start_server_evidence_c4.sh`](scripts/start_server_evidence_c4.sh): the kit's exact
+  `start_server.sh qwen` flags plus `--structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true}'`
+  (vLLM accepts `disable_any_whitespace` only with an explicit xgrammar or guidance backend). The smoke
+  test now fails the run if JSON is not compact.
+- **Fewer frame citations.** `coverage` cites at most 3 representative frames per person; a fact at most 4.
+- **No empty-evidence escape.** A person with no facts must list at least one unresolved domain.
+  A cut-off answer is told to be shorter, not emptier.
+- **Slimmer classifier input.** The frame catalog is `{frame_id: t}`; validated evidence omits the
+  always-complete `checked` lists, empty citation lists and empty notes. Fact IDs are unchanged.
+- **Provenance.** These rules are hashed (`extract_rules`, `classify_view`), so caches made under the
+  first pilot's rules are never reused. Use a new `RUN_ID`.
+- **VM login.** `VM_USER` (for example `"miles"`) when the laptop username is refused by the VM.
+
+Still open: a 32 s window with 8 people fits the 15,000-token classification limit only up to about two
+facts per person per part. More evidence than that needs a design choice (cap facts, shorten the
+commentary in classification, or raise `--max-model-len`).
+
 ### Recovery and cached evidence
 
 Successful matching units are skipped on resume. Failed units remain in the scoring
