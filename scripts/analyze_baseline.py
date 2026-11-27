@@ -179,6 +179,85 @@ def summary(rows, units):
                 all_people_correct=mean([u['correct'] for u in units]))
 
 
+COMPARISON_METRICS = {
+    'accuracy': ('Overall class accuracy', True),
+    'macro_f1': ('Macro-F1 (A–E)', True),
+    'violation_precision': ('Binary violation precision', True),
+    'violation_recall': ('Binary violation recall', True),
+    'violation_f1': ('Binary violation F1', True),
+    'false_alarm_rate': ('False-alarm rate on true E', False),
+    'class_recall_violators': ('Correct violation-class recall', True),
+    'class_correct_r50': ('Correct class and temporal IoU ≥ 0.5', True),
+    'mean_tiou_class_correct': ('Mean temporal IoU, conditional on correct violation class', True),
+    'all_people_correct': ('All people correctly classified in a window', True),
+    'invalid_final_rate': ('Formatting-invalid window rate', False),
+    'invalid_class_rate': ('Invalid class-label rate', False),
+}
+
+
+def metric_change(before, after, higher_is_better=True):
+    if before is None or after is None:
+        return None, 'undefined'
+    delta = after - before
+    if abs(delta) < 1e-12:
+        return delta, 'unchanged'
+    return delta, 'improved' if (delta > 0) == higher_is_better else 'declined'
+
+
+def compare_evaluations(before_people, before_units, after_people, after_units, conditions):
+    """Compare identical person-window scopes using the same unchanged scorer."""
+    key = lambda r: (r['qid'], r['condition'], r['person'])
+    before = {key(r): r for r in before_people}
+    after = {key(r): r for r in after_people}
+    if (len(before) != len(before_people) or len(after) != len(after_people)
+            or before.keys() != after.keys()):
+        raise ValueError('Comparison requires identical, unique person-window scopes')
+    if any(before[k]['gold'] != after[k]['gold'] or
+           before[k]['duration_s'] != after[k]['duration_s'] for k in before):
+        raise ValueError('Comparison gold labels or durations differ')
+    unit_key = lambda r: (r['qid'], r['condition'])
+    if ({unit_key(r) for r in before_units} != {unit_key(r) for r in after_units}
+            or len({unit_key(r) for r in before_units}) != len(before_units)
+            or len({unit_key(r) for r in after_units}) != len(after_units)):
+        raise ValueError('Comparison requires identical, unique window scopes')
+    result = dict(aggregates=[], per_class=[], confusion_changes=[], summaries={}, changes={})
+    for condition in conditions:
+        b = [r for r in before_people if r['condition'] == condition]
+        a = [r for r in after_people if r['condition'] == condition]
+        bs = summary(b, [r for r in before_units if r['condition'] == condition])
+        ns = summary(a, [r for r in after_units if r['condition'] == condition])
+        result['summaries'][condition] = dict(baseline=bs, latest=ns)
+        for metric, (label, higher) in COMPARISON_METRICS.items():
+            delta, change = metric_change(bs[metric], ns[metric], higher)
+            result['aggregates'].append(dict(condition=condition, metric=metric, label=label,
+                baseline=bs[metric], latest=ns[metric], delta=delta, change=change,
+                higher_is_better=higher))
+        bc = collections.Counter((r['gold'], r['prediction']) for r in b)
+        ac = collections.Counter((r['gold'], r['prediction']) for r in a)
+        for cls in CLASSES:
+            bm, nm = class_metrics(b, cls), class_metrics(a, cls)
+            row = dict(condition=condition, class_label=cls, behavior=LABELS[cls],
+                       support=bm['support'], baseline_correct=bc[cls, cls], latest_correct=ac[cls, cls],
+                       baseline_predicted=sum(r['prediction'] == cls for r in b),
+                       latest_predicted=sum(r['prediction'] == cls for r in a))
+            for metric in ['precision', 'recall', 'f1']:
+                delta, change = metric_change(bm[metric], nm[metric])
+                row.update({f'baseline_{metric}': bm[metric], f'latest_{metric}': nm[metric],
+                            f'delta_{metric}': delta, f'change_{metric}': change})
+            result['per_class'].append(row)
+            result['confusion_changes'].append(dict(condition=condition, gold=cls,
+                **{p: ac[cls, p] - bc[cls, p] for p in [*CLASSES, 'INVALID']}))
+        changed = [k for k in before if k[1] == condition and before[k]['prediction'] != after[k]['prediction']]
+        result['changes'][condition] = dict(
+            changed_people=len(changed),
+            newly_correct=sum(not before[k]['correct'] and after[k]['correct'] for k in changed),
+            newly_wrong=sum(before[k]['correct'] and not after[k]['correct'] for k in changed),
+            wrong_to_wrong=sum(not before[k]['correct'] and not after[k]['correct'] for k in changed),
+            new_false_alarms=sum(before[k]['gold'] == 'E' and before[k]['prediction'] == 'E'
+                                 and after[k]['prediction'] in 'ABCD' for k in changed))
+    return result
+
+
 def save_table(out, name, rows, headers=None):
     headers = list(headers or rows[0])
     if 'condition' in headers:
@@ -203,6 +282,9 @@ def main():
     parser.add_argument('--kit', type=Path, required=True, help='Trusted course student_kit_v2.tgz (contains a pickle)')
     parser.add_argument('--out', type=Path, required=True, help='Report directory')
     parser.add_argument('--conditions', nargs='+', choices=CONDITIONS, default=list(CONDITIONS))
+    parser.add_argument('--baseline-results', type=Path,
+                        help='Optional reference JSONL, scored on the exact same windows/classes for paired tables')
+    parser.add_argument('--run-label', default='Essential baseline', help='Human-readable report title')
     parser.add_argument('--qids-file', type=Path,
                         help='Optional JSON list of qids (or a selection.json) that defines the expected windows; '
                              'use the same file for every arm and the baseline so they are scored on identical windows')
@@ -266,6 +348,27 @@ def main():
     sections.append('## failure_counts\n\n' + save_table(args.out, 'failure_counts', table))
     save_table(args.out, 'failure_cases', failures,
                ['qid', 'condition', 'person', 'gold', 'prediction', 'reason'])
+    if args.baseline_results:
+        reference = [json.loads(line) for line in args.baseline_results.read_text().splitlines() if line.strip()]
+        if any(r['cond'] not in CONDITIONS for r in reference):
+            raise ValueError('Reference contains an unknown condition')
+        reference = [r for r in reference if r['cond'] in args.conditions]
+        if args.qids_file:
+            reference = [r for r in reference if r['qid'] in windows]
+        bp, bu, _ = evaluate(reference, windows, intervals, args.conditions)
+        comparison = compare_evaluations(bp, bu, people, units, args.conditions)
+        comparison['provenance'] = dict(
+            baseline=str(args.baseline_results.resolve()), latest=str(args.results.resolve()),
+            baseline_sha256=hashlib.sha256(args.baseline_results.read_bytes()).hexdigest(),
+            latest_sha256=hashlib.sha256(args.results.read_bytes()).hexdigest(),
+            scorer_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            conditions=args.conditions, windows=len(windows),
+            units='Rates and deltas are fractions; multiply by 100 for percentages/percentage-point deltas.')
+        (args.out / 'comparison.json').write_text(json.dumps(comparison, indent=2) + '\n')
+        for name, key in [('aggregate_comparison', 'aggregates'),
+                          ('per_class_comparison', 'per_class'),
+                          ('confusion_changes', 'confusion_changes')]:
+            sections.append(f'## {name}\n\n' + save_table(args.out, name, comparison[key]))
     notes = '''# Essential baseline analysis
 
 All rates are fractions (0–1); N/A means an undefined denominator. Descriptive results only; no confidence intervals or significance tests.
@@ -281,9 +384,13 @@ All rates are fractions (0–1); N/A means an undefined denominator. Descriptive
 - Failure counts mix unit-level format/pipeline issues and person-level prediction failures; reasons overlap. failure_cases.csv provides identifiers for review. No causal failure labels are inferred without inspecting frames.
 - C0=frames/boxes; C1=phase; C2=sterility; C3=zone context; C4=commentary; C4g=length-matched guidelines. See the course prompts for exact composition.
 '''
+    notes = notes.replace('# Essential baseline analysis', '# ' + args.run_label + ' analysis', 1)
+    if args.baseline_results:
+        notes += '\nPaired comparison scores the reference and latest predictions with identical labels, scope and scoring. Positive deltas improve most metrics; lower false-alarm/invalid rates are better. Class metrics do not require correct event timing.\n'
     provenance = dict(results=str(args.results.resolve()), kit=str(args.kit.resolve()),
                       results_sha256=hashlib.sha256(args.results.read_bytes()).hexdigest(),
                       kit_sha256=hashlib.sha256(args.kit.read_bytes()).hexdigest(), conditions=args.conditions,
+                      scorer_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                       qids_file=str(args.qids_file.resolve()) if args.qids_file else None, windows=len(windows))
     (args.out / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
     report = notes + '\n\n' + '\n\n'.join(sections) + '\n'

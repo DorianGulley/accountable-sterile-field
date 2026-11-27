@@ -60,6 +60,31 @@ class BaselineAnalysisTests(unittest.TestCase):
         self.assertEqual(A.tiou((0, 3), [[0, 2], [1, 3]]), 1)
         self.assertEqual(A.class_metrics([{'gold': 'A', 'prediction': 'INVALID'}], 'A')['f1'], 0)
 
+    def test_paired_metrics_and_equal_class_macro_weight(self):
+        def row(cls, prediction):
+            return dict(qid='q1',condition='C4',person=cls,duration_s=3,
+                        gold=cls,prediction=prediction,correct=cls==prediction,tiou=0)
+        before=[row(c,'E') for c in A.CLASSES]
+        after=[row(c,'C' if c=='C' else 'E') for c in A.CLASSES]
+        unit=[dict(qid='q1',condition='C4',duration_s=3,received=True,invalid=False,
+                   invalid_intermediate=False,retried=False,correct=False)]
+        result=A.compare_evaluations(before,unit,after,unit,['C4'])
+        per_class={x['class_label']:x for x in result['per_class']}
+        self.assertEqual(per_class['C']['latest_f1'],1)
+        self.assertEqual(per_class['A']['change_f1'],'unchanged')
+        macro=next(x for x in result['aggregates'] if x['metric']=='macro_f1')
+        self.assertAlmostEqual(macro['baseline'],(1/3)/5)
+        self.assertAlmostEqual(macro['latest'],(1+.4)/5)
+        self.assertAlmostEqual(macro['delta'],sum(x['delta_f1'] for x in result['per_class'])/5)
+        self.assertEqual(result['changes']['C4']['newly_correct'],1)
+
+    def test_paired_scope_mismatch_rejected_and_false_alarm_direction(self):
+        before,units,_=self.evaluate('{"P1":{"class":"A","start_s":0,"end_s":1},"P2":{"class":"E","start_s":null,"end_s":null}}')
+        with self.assertRaisesRegex(ValueError,'identical'):
+            A.compare_evaluations(before,units,before[:-1],units,['C0'])
+        self.assertEqual(A.metric_change(.1,.2,False),(.1,'declined'))
+        self.assertEqual(A.metric_change(None,.2),(None,'undefined'))
+
 
 if __name__ == '__main__':
     unittest.main()

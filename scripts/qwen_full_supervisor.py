@@ -1,5 +1,6 @@
 """Local supervision and result snapshots for the full v2 notebook; standard library only."""
 import argparse
+import hashlib
 import fcntl
 import json
 import os
@@ -12,7 +13,16 @@ import time
 
 RESULT_FILES = {'config.json', 'selection.json', 'status.json', 'out_qwen_bf16.jsonl',
                 'pipeline.log', 'build.log', 'run.log', 'smoke.log', 'out_smoke.jsonl', 'smoke_validation.json', 'recovery_report.json',
-                'environment.txt', 'vllm.log', 'manifest.csv'}
+                'environment.txt', 'vllm.log', 'manifest.csv',
+                'evidence_c4_evidence.jsonl', 'evidence_c4_attempts.jsonl', 'evidence_c4_parts.jsonl',
+                'evidence_c4_extraction_status.json', 'arms/evidence_c4_manifests.jsonl',
+                'arms/evidence_c4_make.json', 'focused_evidence.jsonl', 'focused_attempts.jsonl',
+                'focused_manifest.json', 'protocol.json', 'field_intrusion_evidence.jsonl',
+                'field_intrusion_attempts.jsonl', 'field_intrusion_probe.json', 'actor_contact_evidence.jsonl',
+                'actor_contact_attempts.jsonl', 'actor_inputs.json', 'visual_sanity.json'}
+RESULT_FILES.update({'multiclass_evidence.jsonl','multiclass_attempts.jsonl','multiclass_inputs.json'})
+RESULT_FILES.add('workspace_nodes.json')
+RESULT_FILES.update({'control_receipt.json','all_inputs.json'})
 
 
 def command(args, **kwargs):
@@ -43,6 +53,7 @@ def extract_snapshot(archive, result_dir):
             if member.name not in RESULT_FILES or not member.isfile():
                 raise ValueError('Unexpected snapshot member: ' + member.name)
             target = result_dir / member.name
+            target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_suffix(target.suffix + '.part')
             with bundle.extractfile(member) as src, temporary.open('wb') as dst:
                 import shutil
@@ -86,11 +97,35 @@ print(json.dumps({'status':status, 'busy':busy}))
     return json.loads(remote_python(config, source))
 
 
+def restore_cloud_completion(config,run_dir):
+    """Recover a completed self-stopped run without buying another GPU start."""
+    if not config.get('cloud_final_checkpoint'):return False
+    prefix=config['artifact_bucket']+'/'+run_dir.name+'/'
+    try:
+        marker=json.loads(command(['gcloud','storage','cat',prefix+'cloud_completion.json']))
+    except subprocess.CalledProcessError as exc:
+        if any(s in exc.stderr.lower() for s in ['404','not found','no urls matched','matched no objects or files','does not exist','no such object']):return False
+        raise
+    if marker.get('stage')!='complete':return False
+    for name,key in [('worker.py','worker_sha256'),('actor_inputs.json','inputs_sha256')]:
+        if hashlib.sha256((run_dir/name).read_bytes()).hexdigest()!=marker.get(key):
+            raise ValueError('Cloud completion provenance mismatch: '+name)
+    temporary=run_dir/'cloud_final_snapshot.tgz.part'
+    command(['gcloud','storage','cp',prefix+'final_snapshot.tgz',temporary,'--quiet'])
+    if hashlib.sha256(temporary.read_bytes()).hexdigest()!=marker['archive_sha256']:
+        raise ValueError('Cloud final snapshot checksum mismatch')
+    archive=run_dir/'cloud_final_snapshot.tgz';temporary.replace(archive)
+    extract_snapshot(archive,run_dir/'results')
+    (run_dir/'cloud_completion.json').write_text(json.dumps(marker,indent=2)+'\n')
+    return True
+
+
 def cycle(config, run_dir, starts, max_starts):
     state = command(['gcloud', 'compute', 'instances', 'describe', config['vm'],
                      '--project=' + config['project'], '--zone=' + config['zone'],
                      '--format=value(status)', '--quiet']).strip()
     if state == 'TERMINATED':
+        if restore_cloud_completion(config,run_dir):return 'complete',starts
         saved_status = run_dir/'results/status.json'
         if saved_status.exists():
             stage = json.loads(saved_status.read_text()).get('stage')
@@ -117,6 +152,10 @@ def cycle(config, run_dir, starts, max_starts):
                       "    subprocess.Popen(['bash','pipeline.sh'], cwd=root, stdout=log, "
                       "stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)\n")
         return 'launched', starts
+    if stage in {'complete', 'needs_review', 'failed'}:
+        # The worker can persist terminal status just before releasing its lock.
+        # Keep supervising until the next cycle can snapshot and stop the VM.
+        return 'finishing:' + stage, starts
     return stage, starts
 
 
@@ -143,6 +182,7 @@ def main():
         starts = json.loads(ledger.read_text())['starts'] if ledger.exists() else 0
         try:
             while True:
+                state = 'connection_error'
                 try:
                     state, starts = cycle(config, run_dir, starts, args.max_starts)
                     ledger.write_text(json.dumps({'starts': starts}))
@@ -152,7 +192,10 @@ def main():
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
                     print('Retryable connection/snapshot error:', str(exc),
                           getattr(exc, 'stderr', ''), flush=True)
-                time.sleep(args.poll_seconds)
+                delay = min(args.poll_seconds, 15) if state == 'restarting' or state.startswith('waiting:') else args.poll_seconds
+                if state == 'connection_error':
+                    delay = min(delay, 60)
+                time.sleep(delay)
         finally:
             (run_dir/'supervisor.pid').unlink(missing_ok=True)
 

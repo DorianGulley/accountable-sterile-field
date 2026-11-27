@@ -165,6 +165,66 @@ def compact(obj):
 
 
 BASE_SCHEMA = json.loads((HERE / 'c4_evidence.schema.json').read_text())
+FACT_QUALITY = os.environ.get('EVIDENCE_FACT_QUALITY') == '1'
+QUALITY_CONTRACT = 3 if FACT_QUALITY else 0
+if FACT_QUALITY:
+    EXTRACT_SYSTEM += """
+
+Evidence completeness for this development variant:
+Write facts before coverage. Record supported per-person zone facts from
+C4 zone lines with their stated times and context citations, plus relevant
+visual positive, negative and unknown facts. The commentary examples are
+not observations of this clip. Reuse an identical target name for facts
+about the same zone or person; do not conflate distinct targets.
+For each person, put a domain in unresolved unless you supply a cited fact
+for that domain. A completed checklist is not a substitute for facts.
+If nothing can be established, keep that domain unresolved; do not invent
+an observation or target. Coverage frame_ids should cite only one or two
+representative frames, not enumerate the whole clip. Fact frame_ids must
+still cite the actual evidence for each fact and interval. Cite one or two decisive
+frames per fact, preferably supported interval endpoints. Return compact
+JSON. Do not repeat a fact for every frame; retain the observation interval.
+Keep notes brief and preserve uncertainty rather than inventing details.
+Include at least one grounded fact for each person with a supplied zone
+context, citing that zone context if no visual claim is supported. This
+need not be a violation: T, F and U are all allowed. Do not invent targets,
+behavior or a breach to fill a record. Do not produce a full predicate
+matrix; leave unsupported domains unresolved."""
+    BASE_SCHEMA['required'] = ['facts', 'coverage']
+    BASE_SCHEMA['properties'] = {k: BASE_SCHEMA['properties'][k] for k in ('facts', 'coverage')}
+    BASE_SCHEMA['$defs']['coverage_entry']['properties']['frame_ids']['maxItems'] = 2
+    BASE_SCHEMA['$defs']['fact']['properties']['frame_ids']['maxItems'] = 2
+
+if QUALITY_CONTRACT >= 3:
+    EXTRACT_SYSTEM = """Extract a small set of observable facts for a temporal graph. Do not assign A-E classes.
+Use only this part's frames, timestamps and the original C4 context. Commentary
+examples are reference material, not events from this clip. Gold labels are unavailable.
+
+Focus on candidate interactions with sterile boundaries or between people:
+within_one_foot, back_faces_zone, contact, enters_zone, passing,
+front_faces_other_back. back_faces_zone, contact and enters_zone require a zone target.
+passing/front_faces_other_back require another person; within_one_foot permits either. Passing requires
+movement, not only a static pose. Gaze is not torso orientation and 2D overlap is not contact.
+Use T for supported, F for contradicted and U for uncertain. Occlusion or ambiguous
+scale means U. Do not invent observations, target names, distances or continuity.
+
+Code already reads zone membership and sterility from the literal C4 zone lines.
+Do not recopy those lines into a predicate matrix. Return at most 20 nonredundant
+visual facts, prioritizing the interactions that could distinguish a violation
+from a safe interaction. Include useful negative evidence and explicit unknowns.
+Do not enumerate every predicate for every person or repeat a fact per frame.
+People absent or not addressed remain unknown in code; they never become E.
+
+Use exactly the supplied person IDs and zone target names. A person target must
+be another person, never the subject. Give part-bounded clip-relative start/end
+seconds, with start <= end. Prefer two distinct supporting frames for a duration;
+use a point observation if only one frame supports the fact.
+Optional context citations identify relevant source text, never independent visual proof.
+If no relation is clear, record a legitimate U about a named target; never force a breach.
+
+Return only the compact JSON facts object matching the supplied schema. Code assigns
+fact IDs, target types, provenance labels and coverage/uncertainty metadata. Do not
+add coverage, notes, classifications or a full person-by-predicate matrix."""
 PROMPT_HASHES = {name: sha(text)[:16] for name, text in dict(
     extract_system=EXTRACT_SYSTEM, extract_user=EXTRACT_USER_HEAD + '\x00' + EXTRACT_USER_TAIL,
     classify_system=CLASSIFY_SYSTEM, classify_user=CLASSIFY_USER, retry=RETRY).items()}
@@ -240,9 +300,18 @@ def inline(schema, root=None):
     return schema
 
 
-def evidence_schema(m, part):
+def evidence_schema(m, part, quality=None):
     """Base schema specialized to this part: exact person coverage, known IDs and catalog references."""
     s = copy.deepcopy(BASE_SCHEMA)
+    quality = QUALITY_CONTRACT if quality is None else quality
+    if quality:
+        s['$defs']['coverage_entry']['properties']['frame_ids']['maxItems'] = 2
+        s['$defs']['fact']['properties']['frame_ids']['maxItems'] = 2
+        if quality == 2:
+            s['properties']['facts']['minItems'] = sum(f'zone_{p}' in m['context'] for p in m['ids'])
+    if quality >= 3:
+        import graph_evidence_contract as G
+        s['properties']['facts'].update(minItems=1,maxItems=G.MAX_FACTS)
     frame_ids = [f['frame_id'] for f in part['frames']]
     d = s['$defs']
     d['coverage_entry']['properties']['frame_ids']['items'] = {'enum': frame_ids}
@@ -322,7 +391,8 @@ def response_check(text, finish, schema, invariants):
     return (None, errors) if errors else (obj, [])
 
 
-def evidence_invariants(m, part):
+def evidence_invariants(m, part, quality=None):
+    quality = QUALITY_CONTRACT if quality is None else quality
     frames = {f['frame_id']: f['t'] for f in part['frames']}
     a, b, eps = part['a'], part['b'], 1e-9
 
@@ -362,6 +432,18 @@ def evidence_invariants(m, part):
             outside = [x for x in fr if not s - eps <= frames[x] <= e + eps]
             if outside:
                 errors.append(f'{where}: cited frames {outside} lie outside {num(s)}-{num(e)} s')
+        if quality:
+            domains = {'target_zone_is_sterile': 'zone_identity', 'person_in_unsterile_zone': 'person_zone',
+                       'within_one_foot': 'proximity', 'back_faces_zone': 'orientation',
+                       'front_faces_other_back': 'orientation', 'contact': 'contact',
+                       'enters_zone': 'entry', 'passing': 'passing'}
+            for person in m['ids']:
+                if quality == 2 and f'zone_{person}' in m['context'] and not any(f['person'] == person for f in obj['facts']):
+                    errors.append(f'facts/{person}: supplied zone context needs a cited grounding fact; never invent visual behavior')
+                supported = {domains[f['predicate']] for f in obj['facts'] if f['person'] == person}
+                missing = set(DOMAINS) - supported - set(obj['coverage'][person]['unresolved'])
+                if missing:
+                    errors.append(f'coverage/{person}: no cited facts for {sorted(missing)}; provide grounded facts or mark these domains unresolved. Never invent evidence.')
         return errors
     return check
 
@@ -388,6 +470,9 @@ def classification_invariants(m, fact_ids):
 # ---------- requests ----------
 
 def extraction_messages(m, part, schema):
+    if QUALITY_CONTRACT >= 3:
+        import graph_evidence_contract as G
+        schema = G.generation_schema(m, part)
     head = EXTRACT_USER_HEAD.format(qid=m['qid'], W=num(m['W']), a=num(part['a']), b=num(part['b']),
                                     ids_json=compact(m['ids']), context_catalog_json=compact(m['context']),
                                     evidence_schema_json=compact(schema))
@@ -434,6 +519,8 @@ OVER_LIMIT = re.compile(r'maximum context length|max_model_len|maximum model len
 def http_call(messages, max_tokens, schema):
     body = dict(model=os.environ['MODEL_ID'], messages=messages, temperature=0.0, seed=2026, max_tokens=max_tokens,
                 structured_outputs={'json': schema})
+    if FACT_QUALITY:
+        body['structured_outputs']['disable_any_whitespace'] = True
     data = json.dumps(body).encode()
     last = None
     for attempt in range(3):
@@ -459,9 +546,9 @@ def http_call(messages, max_tokens, schema):
 CALL = http_call  # replaced in tests
 
 
-def run_stage(stage, messages, max_tokens, schema, invariants, log):
+def run_stage(stage, messages, max_tokens, schema, invariants, log, generation_schema=None, normalizer=None):
     """One attempt plus at most one retry with the validator errors. Returns (parsed or None, stage summary)."""
-    generation = inline(schema)
+    generation = inline(generation_schema or schema)
     summary = dict(stage=stage, attempts=0, prompt_tokens=0, completion_tokens=0, latency=0.0)
     for attempt in (1, 2):
         res = CALL(messages, max_tokens, generation)
@@ -474,10 +561,24 @@ def run_stage(stage, messages, max_tokens, schema, invariants, log):
         for k in ('prompt_tokens', 'completion_tokens'):
             summary[k] += res['usage'].get(k, 0)
         summary['finish'] = res['finish']
-        obj, errors = response_check(res['text'], res['finish'], schema, invariants)
+        normalization = None
+        if normalizer and res['finish'] == 'stop':
+            try:
+                raw = strict_json(res['text'])
+                errors = schema_errors(raw, generation_schema)
+                obj = None
+                if not errors:
+                    adapted, normalization = normalizer(raw)
+                    obj, errors = response_check(compact(adapted), res['finish'], schema, invariants)
+            except (ValueError, KeyError, TypeError) as exc:
+                obj, errors = None, [f'compact fact normalization failed: {exc}']
+        else:
+            obj, errors = response_check(res['text'], res['finish'], schema, invariants)
         log(dict(attempt=attempt, text=res['text'], finish=res['finish'], usage=res['usage'],
-                 latency=res['latency'], errors=errors))
+                 latency=res['latency'], errors=errors, **({'normalization': normalization} if normalization else {})))
         if obj is not None:
+            if normalization:
+                obj['normalization_audit'] = normalization
             return obj, summary
         summary['first_attempt_errors' if attempt == 1 else 'errors'] = errors[:20]
         if attempt == 1:
@@ -550,15 +651,26 @@ def index_rows(rows):
 
 class Runner:
     def __init__(self, out_dir, extract_tokens=4096, classify_tokens=2048, server_version=None,
-                 retry_failed=False, reclassify=False):
+                 retry_failed=False, reclassify=False, extract_only=False, cache_parts=False):
         self.out_dir, self.lock = out_dir, threading.Lock()
         self.extract_tokens, self.classify_tokens = extract_tokens, classify_tokens
         self.retry_failed, self.reclassify = retry_failed, reclassify
+        self.extract_only = extract_only
+        self.cache_parts = cache_parts
         self.paths = {k: out_dir / f for k, f in dict(
             out=f'out_arm-{ARM}.jsonl', evidence='evidence_c4_evidence.jsonl', audit='evidence_c4_audit.jsonl',
             attempts='evidence_c4_attempts.jsonl').items()}
+        if cache_parts:
+            self.paths['parts'] = out_dir / 'evidence_c4_parts.jsonl'
         for path in self.paths.values():
             recover_jsonl(path)
+        self.part_cache = {}
+        if cache_parts:
+            for row in read_jsonl(self.paths['parts']):
+                key = (row['qid'], row['part']['part_id'])
+                if key in self.part_cache:
+                    raise ValueError(f'duplicate saved extraction part {key}')
+                self.part_cache[key] = row
         self.evidence = index_rows(read_jsonl(self.paths['evidence']))
         self.results = index_rows(read_jsonl(self.paths['out']))
         self.done = {q for q, r in self.results.items() if 'error' not in r and r.get('finish') == 'stop'}
@@ -567,6 +679,13 @@ class Runner:
                          caps=dict(extract=extract_tokens, classify=classify_tokens))
         common = dict(contract_version=1, model=self.meta['model'], server_version=server_version,
                       temperature=0.0, seed=2026)
+        if FACT_QUALITY:
+            common['evidence_quality_contract'] = QUALITY_CONTRACT
+            if QUALITY_CONTRACT >= 3:
+                import graph_evidence_contract as G
+                common['visual_contract_sha256'] = G.digest()
+        if os.environ.get('EVIDENCE_SERVER_SETTINGS'):
+            common['server_settings'] = json.loads(os.environ['EVIDENCE_SERVER_SETTINGS'])
         self.extract_provenance = dict(common, max_tokens=extract_tokens, schema_sha256=sha(BASE_SCHEMA),
             prompts={k: PROMPT_HASHES[k] for k in ('extract_system', 'extract_user', 'retry')})
         template = classification_schema(dict(ids=['PERSON'], context={'CONTEXT': ''}), ['FACT'])
@@ -583,6 +702,10 @@ class Runner:
     def should_process(self, m):
         """Validate provenance before skipping anything, including successful rows."""
         check_manifest(m)
+        for part in m['parts']:
+            saved = self.part_cache.get((m['qid'], part['part_id']))
+            if saved:
+                self.validate_part(m, part, saved)
         previous, cached = self.results.get(m['qid']), self.evidence.get(m['qid'])
         for record in (previous, cached):
             if record is None:
@@ -602,6 +725,8 @@ class Runner:
                 errors += evidence_invariants(m, part)(obj) if not errors else []
                 if (saved['a'], saved['b']) != (part['a'], part['b']) or errors:
                     raise ValueError(f'{m["qid"]}: cached evidence failed validation: {errors}')
+        if self.extract_only:
+            return cached is None
         if previous and previous.get('classification_provenance') != self.classify_provenance and not self.reclassify:
             raise ValueError(f'{m["qid"]}: classifier changed; use --reclassify or a new output directory')
         if previous and m['qid'] in self.done:
@@ -654,16 +779,45 @@ class Runner:
             row['error'] = error
         self.save_result(row)
 
+    def validate_part(self, m, part, saved):
+        obj = saved['part']
+        if saved.get('input_sha256') != m['input_sha256'] or saved.get('extraction_provenance') != self.extract_provenance:
+            raise ValueError(f'{m["qid"]}: stale partial extraction provenance')
+        if saved.get('part_sha256') != sha(obj):
+            raise ValueError(f'{m["qid"]}: partial extraction checksum mismatch')
+        errors = schema_errors({k: obj[k] for k in ('coverage', 'facts')}, evidence_schema(m, part))
+        if not errors:
+            errors += evidence_invariants(m, part)(obj)
+        if (obj['part_id'], obj['a'], obj['b']) != (part['part_id'], part['a'], part['b']) or errors:
+            raise ValueError(f'{m["qid"]}: invalid cached extraction part: {errors}')
+
     def extract(self, m):
         parts, stages = [], []
         for part in m['parts']:
+            saved = self.part_cache.get((m['qid'], part['part_id']))
+            if saved:
+                self.validate_part(m, part, saved)
+                parts.append(saved['part']); stages.append(saved['stage'])
+                continue
             schema = evidence_schema(m, part)
-            obj, summary = run_stage('extract', extraction_messages(m, part, schema), self.extract_tokens, schema,
-                                     evidence_invariants(m, part), self.logger(m, 'extract', part['part_id']))
+            kwargs = {}
+            prompt_schema = schema
+            if QUALITY_CONTRACT >= 3:
+                import graph_evidence_contract as G
+                prompt_schema = G.generation_schema(m, part)
+                kwargs = dict(generation_schema=prompt_schema, normalizer=lambda raw: G.normalize(raw, m, part))
+            obj, summary = run_stage('extract', extraction_messages(m, part, prompt_schema), self.extract_tokens, schema,
+                                     evidence_invariants(m, part), self.logger(m, 'extract', part['part_id']), **kwargs)
             summary['part_id'] = part['part_id']; stages.append(summary)
             if obj is None:
                 return None, stages
-            parts.append(dict(part_id=part['part_id'], a=part['a'], b=part['b'], **obj))
+            completed = dict(part_id=part['part_id'], a=part['a'], b=part['b'], **obj)
+            parts.append(completed)
+            if self.cache_parts:
+                saved = dict(qid=m['qid'], input_sha256=m['input_sha256'], part=completed, stage=summary,
+                             extraction_provenance=self.extract_provenance, part_sha256=sha(completed))
+                self.append('parts', saved)
+                self.part_cache[(m['qid'], part['part_id'])] = saved
         record = dict(qid=m['qid'], input_sha256=m['input_sha256'], parts=parts, stages=stages,
                       extraction_provenance=self.extract_provenance, evidence_sha256=sha(parts))
         self.append('evidence', record)
@@ -675,6 +829,8 @@ class Runner:
             return
         cached = self.evidence.get(m['qid'])
         record, stages = (cached, list(cached['stages'])) if cached else self.extract(m)
+        if self.extract_only:
+            return
         if record is None:
             failure = stages[-1].get('error')
             return self.finish(m, stages, error='over_limit' if failure == 'over_limit' else 'extraction_failed')
@@ -749,8 +905,12 @@ def cmd_smoke(a):
     manifests = read_jsonl(a.arms_dir / 'evidence_c4_manifests.jsonl')
     if manifests:
         m = manifests[0]; part = m['parts'][0]
-        for name, schema in [('extraction', evidence_schema(m, part)),
-                             ('classification', classification_schema(m, ['part1:e01']))]:
+        extraction = evidence_schema(m, part)
+        if QUALITY_CONTRACT >= 3:
+            import graph_evidence_contract as G
+            extraction = G.generation_schema(m, part)
+        for name, schema in ([('extraction', extraction)] +
+                             ([] if a.extract_only else [('classification', classification_schema(m, ['part1:e01']))])):
             res = CALL([{'role': 'user', 'content': 'Return any JSON object that matches the required format.'}],
                        64, inline(schema))
             accepted = 'error' not in res
@@ -765,7 +925,7 @@ def cmd_run(a):
         raise SystemExit('No manifests; run "evidence_c4.py make" first')
     a.out_dir.mkdir(parents=True, exist_ok=True)
     runner = Runner(a.out_dir, a.extract_max_tokens, a.classify_max_tokens, server_version(),
-                    retry_failed=a.retry_failed, reclassify=a.reclassify)
+                    retry_failed=a.retry_failed, reclassify=a.reclassify, extract_only=a.extract_only, cache_parts=getattr(a, 'cache_parts', False))
     todo = [m for m in manifests if runner.should_process(m)][:a.limit]
     print(f'evidence-c4: {len(runner.done)} done, {len(todo)} to do', flush=True)
     t0, n = time.time(), [0]
@@ -776,8 +936,21 @@ def cmd_run(a):
             n[0] += 1
             if n[0] % 10 == 0 or n[0] == len(todo):
                 print(f'evidence-c4 {n[0]}/{len(todo)}, {time.time() - t0:.0f}s', flush=True)
+    parallel = [m for m in todo if m['W'] == 3] if getattr(a, 'serial_long', False) else todo
     with ThreadPoolExecutor(a.workers) as ex:
-        list(ex.map(one, todo))
+        list(ex.map(one, parallel))
+    if getattr(a, 'serial_long', False):
+        for m in todo:
+            if m['W'] != 3:
+                one(m)
+    if a.extract_only:
+        missing = [m['qid'] for m in manifests if m['qid'] not in runner.evidence]
+        report = dict(mode='extract_only', expected_windows=len(manifests),
+                      cached_windows=len(manifests) - len(missing),
+                      missing_or_failed_qids=missing, complete=not missing)
+        durable_write(a.out_dir / 'evidence_c4_extraction_status.json',
+                      (json.dumps(report, indent=2) + '\n').encode())
+        print(json.dumps(report), flush=True)
 
 
 def main():
@@ -787,13 +960,19 @@ def main():
     mk.add_argument('--out', type=Path, required=True); mk.add_argument('--qids-file', type=Path)
     mk.add_argument('--extract-max-tokens', type=int, default=4096)
     sm = sub.add_parser('smoke'); sm.add_argument('--arms-dir', type=Path, required=True)
+    sm.add_argument('--extract-only', action='store_true')
     rn = sub.add_parser('run'); rn.add_argument('--arms-dir', type=Path, required=True)
     rn.add_argument('--out-dir', type=Path, required=True); rn.add_argument('--workers', type=int, default=2)
     rn.add_argument('--limit', type=int); rn.add_argument('--extract-max-tokens', type=int, default=4096)
     rn.add_argument('--classify-max-tokens', type=int, default=2048)
     rn.add_argument('--retry-failed', action='store_true', help='Retry failed units, reusing valid extraction evidence')
     rn.add_argument('--reclassify', action='store_true', help='Reclassify all selected units from compatible cached evidence')
+    rn.add_argument('--extract-only', action='store_true', help='Cache evidence only; retry missing windows on resume, never call classification')
+    rn.add_argument('--cache-parts', action='store_true', help='Durably cache each validated part to avoid repeating completed work after Spot interruption')
+    rn.add_argument('--serial-long', action='store_true', help='Parallelize 3-second windows only; process longer windows one at a time to avoid KV-cache pressure')
     a = ap.parse_args()
+    if a.cmd == 'run' and a.extract_only and a.reclassify:
+        ap.error('--extract-only and --reclassify are mutually exclusive')
     {'make': cmd_make, 'smoke': cmd_smoke, 'run': cmd_run}[a.cmd](a)
 
 

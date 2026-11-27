@@ -38,3 +38,6 @@ runs/
 
 output/
 tmp/
+# Local pose-extractor environment (Stage 1 gold-guided extraction)
+.venv-pose/
+.venv-mlx/

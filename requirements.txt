@@ -8,3 +8,6 @@ numpy
 scipy
 matplotlib
 jsonschema
+
+# Local physical-evidence labeling: bundled ffmpeg for preparing source-frame videos.
+imageio-ffmpeg

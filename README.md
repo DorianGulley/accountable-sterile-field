@@ -20,6 +20,16 @@ live execution. Keep the local supervisor running on an awake laptop or in tmux/
 
 ## Essential baseline analysis
 
+For the human physical-evidence benchmark, open the local [labeling studio](http://127.0.0.1:8768/).
+Start it with `.venv/bin/python scripts/physical_labeler.py` if needed.
+The [labeling guide](docs/physical_evidence_labeler.md) explains the five-clip pilot,
+20-clip A–E sample, observation controls, autosave and JSON/CSV export.
+
+The A–E evidence-first subset experiment stopped without a validated improvement;
+confirmation was not run. See [the experiment record](docs/multiclass_subset_experiment.md)
+for the flat-versus-graph comparison and failure analysis. Local all-class tables,
+charts and a read-only review notebook are preserved with the numbered subset runs.
+
 [`scripts/analyze_baseline.py`](scripts/analyze_baseline.py) prints readable Markdown
 tables and saves `report.md`, CSV tables, `failure_cases.csv`,
 and input checksums in `provenance.json`. It reads local results and ground truth
@@ -134,8 +144,9 @@ provenance are rejected. Nothing is silently relabeled as E or credited to new p
 To change only the classifier prompt or output cap, use `--reclassify` in the same
 directory. Compatible extraction evidence is reused, while predictions and classifier
 provenance are updated. Extraction provenance remains unchanged. Do not use this flag
-to bypass a changed extraction configuration. Evidence is cached after a full window's
-extraction succeeds; saving individual completed parts is not implemented yet.
+to bypass a changed extraction configuration. By default evidence is cached after a full window's
+extraction succeeds. The supervised cloud worker can enable `--cache-parts` to
+durably preserve and validate individual completed parts across Spot interruptions.
 
 The estimated context-size warning remains unresolved for longer clips. These recovery
 changes do not establish that the default token caps fit the server or that accuracy
@@ -149,3 +160,67 @@ Score against the original C4 on identical windows, and look at 32 s windows sep
 ```
 
 Offline tests: `python3 -I tests/test_evidence_c4.py` (needs `jsonschema`).
+
+### Idea 5: temporal graph pilot
+
+The actor-bound follow-up completed 40,264/40,264 queries over 2,840 windows and
+20,023 people, with zero query failures and two recovered Spot interruptions.
+The C-only supplement recovered 28 correct C detections but added 59 false alarms
+and one wrong violation class. Class accuracy fell from 84.73% to 84.58%; macro-F1
+rose from 20.24% to 26.24%, and C recall rose from 0% to 46.67%. Held-out test
+accuracy also fell (84.70% to 84.48%). The earlier clean 135-person confirmation
+had five recoveries and no new false alarms, so its precision did not generalize.
+This is a mixed result, not an overall accuracy win. Baseline and hybrid outputs
+remain separate under `notebooks/qwen_benchmark_runs/temporal-actor-contact-full-001`.
+See `analysis_merged_fields/final_summary.json`, `split_report.json`, and
+`corrections.csv` there, and `docs/focused_graph_trial.md` for method and limits.
+
+The all-class reanalysis is in that run's `all_class_comparison/report.html`,
+with full/test precision, recall and F1 for A–E, metric deltas, confusion matrices,
+and PNG/SVG figures. `scripts/analyze_baseline.py --baseline-results REFERENCE`
+adds paired comparison tables while preserving the existing scoring rules.
+`scripts/render_class_comparison.py RUN_DIR/all_class_comparison` regenerates the
+visual report (requires matplotlib). Each report records source/input checksums;
+the rerun reproduces the frozen aggregate scores exactly.
+
+The working review notebook is `notebooks/qwen_temporal_rules_c4.ipynb`. It reads
+saved local results and makes no cloud calls. The completed development pilot is
+`notebooks/qwen_benchmark_runs/temporal-c4-smoke-005`: two 3-second and two 8-second
+windows, 29 people, three labeled violations. All four extraction records passed
+validation; the graph resolved zero people and recovered none of the labeled
+violations. The full dataset was not launched. Temporary cloud resources were
+removed after verifying local evidence, checkpoints, provenance and checksums.
+
+The pipeline's current visual contract is in `scripts/graph_evidence_contract.py`.
+Qwen returns at most 20 compact visual facts; code assigns IDs/types/source labels
+and computes conservative uncertainty metadata. Literal C4 zone annotations are
+read locally; no event is inferred merely from zone membership or a zone change.
+Unmentioned people and unknown relationships never become E. The compact contract
+avoids repeating per-person metadata on the GPU, including clips with 40 expected IDs.
+
+`scripts/temporal_cloud_worker.py` runs the extraction-only job against the cached
+baseline package. `scripts/temporal_cloud_control.py` installs an isolated run on
+an existing VM and starts the local recovery supervisor, with an optional Spot
+capacity wait. `scripts/qwen_full_supervisor.py` snapshots evidence/attempts/parts,
+resumes after interruptions and stops terminal compute. No classifier GPU stage
+is used. `--cache-parts` durably preserves completed extraction parts; `--serial-long`
+keeps long requests from competing for the KV cache while short windows share workers.
+
+To reproduce the local analysis from saved outputs:
+
+```bash
+.venv/bin/python scripts/assess_temporal_pilot.py \
+  notebooks/qwen_benchmark_runs/temporal-c4-smoke-005 \
+  --kit notebooks/qwen_benchmark_runs/full-v2-001/student_kit_v2.tgz \
+  --baseline notebooks/qwen_benchmark_runs/full-v2-001/results/out_qwen_bf16.jsonl
+```
+
+This validates evidence again, constructs temporal graphs, reports person coverage
+and scores the same C4 windows for the graph and baseline. All abstentions remain
+in denominators. `pilot_decision.json` records the go/no-go decision, bound to the frozen
+`pilot_assessment_at_decision.json`. Rerunning analysis regenerates computed
+diagnostics without changing those saved decision artifacts.
+
+See `docs/temporal_rules_smoke.md` for semantics, provenance and pilot limitations.
+The failed early interfaces and their logs remain under separate local run IDs.
+Offline verification: `.venv/bin/python -I -m unittest discover -s tests`.

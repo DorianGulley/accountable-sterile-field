@@ -54,6 +54,12 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual(S.cycle(C,Path('/tmp/test'),0,12),(stage,0))
                 snapshot.assert_called_once();self.assertIn('stop',command.call_args.args[0])
 
+    def test_terminal_status_waits_for_lock_release_before_exit(self):
+        for stage in ('complete','failed','needs_review'):
+            with patch.object(S,'command',return_value='RUNNING') as command, patch.object(S,'inspect_remote',return_value={'busy':True,'status':{'stage':stage}}), patch.object(S,'snapshot') as snapshot:
+                self.assertEqual(S.cycle(C,Path('/tmp/test'),0,12),('finishing:'+stage,0))
+                snapshot.assert_called_once();self.assertEqual(command.call_count,1)
+
     def test_supervisor_survives_command_timeout_and_reports_startup(self):
         import sys
         with tempfile.TemporaryDirectory() as directory:
