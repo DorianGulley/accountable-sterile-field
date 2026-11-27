@@ -258,3 +258,23 @@ LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_build_c4.py
 LEAKFREE_VERSION=v2 scripts/leakfree_cloud.sh snapshot|create ZONE|upload|start|fetch|delete|delete-snapshot
 LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_bootstrap.py --extra step3_gbm=RUN/learned/gbm_no_c4__confirmation_predictions_v2.jsonl --gate step3_gbm --out bootstrap_v2_test.json
 ```
+
+## B/C/D development, training sessions only (`scripts/leakfree_bcd.py`, `bcd/`)
+Leave-one-session-out over the 27 v2 training sessions; the threshold rule uses inner 5-fold grouping by session. The test sessions are not scored. Paired cluster-bootstrap ranges are against the frozen step-3 design (`base`) under the same protocol. Training support (person-windows): A 251, B 44, C 53, D 31.
+
+| variant | macro A–D | B correct | C correct | D correct | false alarms | macro vs base |
+|---|---|---|---|---|---|---|
+| base (frozen step 3) | 12.4 | 5 | 18 | 2 | 6.0% | — |
+| + phase | 13.8 | 8 | 19 | 2 | 5.8% | +1.4 [0.0, +3.0] |
+| + B/C geometry features | 7.3 | 12 | 1 | 1 | 10.7% | −4.9 [−9.1, −1.1] |
+| + D motion features | 11.0 | 6 | 17 | 1 | 8.3% | −1.3 [−3.7, +0.9] |
+| + phase, plus B/C/D one-vs-rest detectors that may only relabel E | 14.0 | 14 | 19 | 2 | 6.7% | +1.6 [+0.1, +3.2] |
+
+Regularised GBM and logistic regression on the full feature set were worse (macro 6.7–8.4).
+
+**Findings.**
+- The new geometry features do carry signal one at a time. Distance from an unsterile person's feet to the sterile floor region has AUC 0.82 for C vs E. Distance to the nearest sterile-zone person has AUC 0.73–0.80 for B, C and D.
+- But adding them to the multiclass model collapses C: 44 of the 53 training C person-windows (about 26 distinct people) come from S016 and S017. There, C people are small, far-away figures in 32 s windows in the outside zone, and the base model's C detection depends on that look.
+- B, C and D people are mostly missed (predicted E), not confused with each other.
+- D does not move with any track feature. Our tracks reach only 31 of 55 D person-windows overall, so tracking through close passes caps it.
+- The one-vs-rest variant is a small, development-level gain (B +4.2 [+0.2, +8.7]). It is not frozen or tested: the v2 test cohort has already been used once, and a gain this size (about 1–2 B people on test) is below what the test can detect.
