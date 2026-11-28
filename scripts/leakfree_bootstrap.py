@@ -118,7 +118,7 @@ def gate(paired, base_people, new_people, support):
     return report
 
 
-def run(n, extra, seed=0, gate_name=None):
+def run(n, extra, seed=0, gate_name=None, base='leakfree_C4'):
     tracks, w, intervals, recs = systems(extra)
     rng = np.random.default_rng(seed)
     rep = {}
@@ -135,7 +135,6 @@ def run(n, extra, seed=0, gate_name=None):
         for name in conf:
             r['systems'][name] = {mt: dict(point=float(point[name][mt]), lo=float(np.percentile(boot[name][mt], 2.5)),
                                            hi=float(np.percentile(boot[name][mt], 97.5))) for mt in METRICS}
-        base = 'leakfree_C4'
         for name in conf:
             if name == base:
                 continue
@@ -167,10 +166,11 @@ if __name__ == '__main__':
     a.add_argument('--extra', nargs='*', default=[])
     a.add_argument('--out', default='bootstrap.json')
     a.add_argument('--gate', default=None, help='apply the agreed success criteria to this --extra system')
+    a.add_argument('--base', default='leakfree_C4', help='reference system for paired differences and the gate')
     x = a.parse_args()
     extra = [tuple(e.split('=', 1)) for e in x.extra]
-    rep = run(x.n, extra, gate_name=x.gate)
-    rep['method'] = dict(n=x.n, seed=0, unit='overlapping-window cluster within session', interval='percentile 95%')
+    rep = run(x.n, extra, gate_name=x.gate, base=x.base)
+    rep['method'] = dict(n=x.n, seed=0, unit='overlapping-window cluster within session', interval='percentile 95%', base=x.base)
     (C.RUN / 'scores' / x.out).write_text(json.dumps(rep, indent=1) + '\n')
     show({k: v for k, v in rep.items() if k != 'method'})
     for coh in ('development', 'confirmation'):

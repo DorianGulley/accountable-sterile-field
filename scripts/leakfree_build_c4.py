@@ -6,6 +6,7 @@ Only difference in imagery: the clean 512x288 frame is resized from our 1280x720
 the 4K original (both LANCZOS). Output: RUN/pkg/frames/<qid>/fNNN.jpg, RUN/pkg/requests_qwen.jsonl
 with image URLs under file:///data/leakfree/pkg/frames (never the original /data/pkg).
 """
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -25,9 +26,16 @@ PKG = 'pkg_v2' if V2 else 'pkg'
 PREFIX = f'file:///data/leakfree/{PKG}/frames'
 
 
-def main():
+def main(pkg_name=None, sessions=None):
+    """Default: v1 -> pkg (all v1 windows); v2 -> pkg_v2 (test sessions). With --pkg/--sessions (v2 only): build those
+    sessions' windows from RUN/frames512 into RUN/<pkg>/frames and RUN/<pkg>/requests_<session>.jsonl."""
+    global PKG, PREFIX
     tracks = json.loads(C.TRACKS.read_text())['windows']
-    if V2:
+    if sessions:
+        assert V2 and pkg_name
+        PKG, PREFIX = pkg_name, f'file:///data/leakfree/{pkg_name}/frames'
+        tracks = [t for t in tracks if t['session'] in set(sessions)]
+    elif V2:
         tracks = [t for t in tracks if t['session'] in C.NEW_TEST]
     bj = json.loads((C.KIT / 'data/blocks_full.json').read_text())
     blocks = {q: bj['sets'][i] for q, i in bj['map'].items()}
@@ -66,9 +74,14 @@ def main():
                 user.append({'type': 'text', 'text': x['text']})
         msgs = [{'role': 'system', 'content': m[0]['content']}, {'role': 'user', 'content': user}]
         units.append(BK.to_unit(dict(custom_id=f'{q}|C4', qid=q, cond='C4', W=t['W'], ids=t['ids']), msgs, t['W']))
-    (pkg / 'requests_qwen.jsonl').write_text(''.join(json.dumps(u, ensure_ascii=False) + '\n' for u in units))
-    print('units', len(units), 'frames', sum(t['N'] for t in tracks), 'sha256', C.sha(pkg / 'requests_qwen.jsonl'))
+    rq = pkg / (f'requests_{"_".join(sessions)}.jsonl' if sessions else 'requests_qwen.jsonl')
+    rq.write_text(''.join(json.dumps(u, ensure_ascii=False) + '\n' for u in units))
+    print('units', len(units), 'frames', sum(t['N'] for t in tracks), 'sha256', C.sha(rq))
 
 
 if __name__ == '__main__':
-    main()
+    a = argparse.ArgumentParser()
+    a.add_argument('--pkg')
+    a.add_argument('--sessions', nargs='*')
+    x = a.parse_args()
+    main(x.pkg, x.sessions)

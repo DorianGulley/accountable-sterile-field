@@ -257,6 +257,9 @@ LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_confirm.py      # freeze +
 LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_build_c4.py
 LEAKFREE_VERSION=v2 scripts/leakfree_cloud.sh snapshot|create ZONE|upload|start|fetch|delete|delete-snapshot
 LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_bootstrap.py --extra step3_gbm=RUN/learned/gbm_no_c4__confirmation_predictions_v2.jsonl --gate step3_gbm --out bootstrap_v2_test.json
+# Qwen trained layer
+scripts/leakfree_cloud_lp.sh snapshot|create ZONE|upload|start|fetch|delete|delete-snapshot; .venv/bin/python scripts/leakfree_stream_frames.py --upload; scripts/leakfree_cloud_lp.sh ready
+LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_qwen_layer.py features|dev|freeze NAME
 ```
 
 ## B/C/D development, training sessions only (`scripts/leakfree_bcd.py`, `bcd/`)
@@ -278,3 +281,42 @@ Regularised GBM and logistic regression on the full feature set were worse (macr
 - B, C and D people are mostly missed (predicted E), not confused with each other.
 - D does not move with any track feature. Our tracks reach only 31 of 55 D person-windows overall, so tracking through close passes caps it.
 - The one-vs-rest variant is a small, development-level gain (B +4.2 [+0.2, +8.7]). It is not frozen or tested: the v2 test cohort has already been used once, and a gain this size (about 1–2 B people on test) is below what the test can detect.
+
+## Qwen kept in the pipeline: a trained layer on Qwen's outputs (`scripts/leakfree_qwen_layer.py`, `qwen_layer/`)
+**Inputs from Qwen (9 numbers per person).**
+- Qwen3-VL-8B was rerun on all 2,840 v2 windows with the same C4 prompt and greedy decoding, recording token probabilities (`scripts/leakfree_run_lp.py`).
+- From the C4 answer: the probability of each class letter A–E at the class position. For 32 s windows this is read from the part-4 answer.
+- Four yes/no probes per person, one per breach definition, asked after the same frames and context. The feature is P("yes"). For 32 s windows each part is probed and the maximum is taken.
+
+**Run checks.**
+- All 14,760 people have class probabilities, and 18,624 of 18,624 probe answers are valid.
+- The C4 text is identical to the earlier zero-shot runs on 1,648 of 1,772 windows (1,667 parse identically). The rest is GPU batching nondeterminism.
+- Run: Spot L4 `leakfree-lp`, 12.4 h with one restart at the 12 h cap, about $5.60. VM and snapshot deleted after hash-verified fetch (`remote_outputs.txt`).
+
+**Designs, training sessions only** (leave one session out; zero-shot is this run's own greedy text). The table gives macro A–D and correct/predicted per class.
+
+| design | macro | A | B | C | D | false alarms |
+|---|---|---|---|---|---|---|
+| zero-shot Qwen | 2.5 | 53/1294 | 6/393 | 0/31 | 1/461 | 17.0% |
+| step 3 (track features, no Qwen) | 12.4 | 68/495 | 5/169 | 18/108 | 2/66 | 6.0% |
+| Qwen-only, GBM | 5.3 | 41/970 | 5/182 | 15/244 | 0/73 | 11.3% |
+| Qwen-only, logistic regression | 6.4 | 5/119 | 10/366 | 22/230 | 3/203 | 6.9% |
+| hybrid: step-3 features + Qwen, GBM | 13.5 | 94/902 | 8/173 | 22/106 | 1/43 | 8.9% |
+
+- On training, both Qwen-only designs passed the gate against zero-shot (logistic regression: macro +1.4 to +6.3).
+- The hybrid passed against zero-shot (+6.7 to +14.6) but not against step 3 (macro −1.2 to +3.4, false alarms +2.3 to +3.5).
+- Frozen: `qwen_only_logreg` (threshold 0.7) and `hybrid_gbm` (threshold 0.6), with receipts written before test predictions. `qwen_only_gbm` was not frozen or tested.
+
+**Test result. This is the SECOND use of the v2 test sessions; both frozen designs are reported** (`scores/bootstrap_v2_qwen_only.json`, `bootstrap_v2_hybrid.json`, `bootstrap_v2_hybrid_vs_step3.json`). Support: A 177, B 17, C 7, D 24.
+
+| system | macro | A F1 | B | C | D | false alarms |
+|---|---|---|---|---|---|---|
+| zero-shot Qwen | 2.0 | 7.3 | 1/17 | 0/7 | 0/24 | 17.2% |
+| step 3 | 12.2 | 25.7 | 3/17 | 1/7 | 3/24 | 4.8% |
+| Qwen-only, logistic regression | 1.8 | 0.0 | 3/17 | 1/7 | 1/24 | 5.1% |
+| hybrid | 10.0 | 20.7 | 5/17 | 2/7 | 1/24 | 9.7% |
+
+- **Qwen-only vs zero-shot: fails.** Macro −0.2 [−1.7, +1.7]. False alarms fall by 12 points and B, C and D each gain 1–2 people, but A is abandoned (0 F1; one A prediction in total).
+- **Hybrid vs zero-shot: passes**, with every class improved. Macro +8.0 [+4.1, +12.5]; A +13.4; B +7.1 [+0.9, +14.5]; C 2/7 vs 0; D 1/24 vs 0; false alarms −7.5.
+- **Hybrid vs step 3: fails.** Macro −2.2 [−5.7, +1.2]; false alarms +4.8 [+4.1, +5.6]. It gains B (+2 people) and C (+1), but loses A precision and D.
+- **Reading.** Qwen's probabilities alone carry B/C signal but not enough to build a classifier on. Combined with track features, Qwen keeps the pipeline well above zero-shot, but on this test it adds nothing over track features alone.
