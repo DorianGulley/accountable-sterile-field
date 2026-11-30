@@ -1,13 +1,13 @@
-# Local notebook environment; vLLM is installed separately on the GPU VM by the course kit.
-jupyterlab
+# Analysis environment (.venv): scoring, tracking, classifiers, bootstrap, report.
+numpy==2.5.4
+scipy==1.18.1
+pandas==3.1.1
+scikit-learn==1.9.1
+joblib==1.6.0
+pillow==13.0.0
 
-# Used when inspecting the course kit and running its optional local analysis.
-pandas
-pillow
-numpy
-scipy
-matplotlib
-jsonschema
-
-# Local physical-evidence labeling: bundled ffmpeg for preparing source-frame videos.
-imageio-ffmpeg
+# Person detection runs in a separate environment (.venv-pose) with:
+#   torch==2.15.0 transformers==5.24.1 pillow==13.0.0 numpy==2.5.5   (RT-DETR R50)
+# Qwen3-VL-8B runs on a temporary Spot L4 VM booted from the course kit's VM image:
+#   vllm==0.31.0 torch==2.13.0 transformers==5.17.0
+# Cloud scripts need the Google Cloud CLI (gcloud).
