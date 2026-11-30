@@ -105,7 +105,7 @@ def score_cohort(name, qids, tracks, w, intervals, rng):
                                  summary=dict(macro_f1_ABCD=sm['macro_f1_ABCD'], violation_precision=sm['violation_precision'],
                                               violation_recall=sm['violation_recall'], violation_f1=sm['violation_f1'],
                                               false_alarm_rate=sm['false_alarm_rate'], accuracy=sm['accuracy'], people=sm['people']),
-                                 classes=pc, breach_predictions_on_unmatched_tracks=unmatched)
+                                 classes=pc, breach_predictions_on_unmatched_tracks=dict(sorted(unmatched.items())))
     k = next(iter(conf.values())).shape[0]
     draws = rng.integers(0, k, size=(N, k))
     boot, point = {}, {}
