@@ -260,6 +260,8 @@ LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_bootstrap.py --extra step3
 # Qwen trained layer
 scripts/leakfree_cloud_lp.sh snapshot|create ZONE|upload|start|fetch|delete|delete-snapshot; .venv/bin/python scripts/leakfree_stream_frames.py --upload; scripts/leakfree_cloud_lp.sh ready
 LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_qwen_layer.py features|dev|freeze NAME
+# Write-up metrics: all systems re-scored from saved predictions -> RUN/report/{tables.md,metrics.json,per_class.csv,inputs.json}
+LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_report.py
 ```
 
 ## B/C/D development, training sessions only (`scripts/leakfree_bcd.py`, `bcd/`)
