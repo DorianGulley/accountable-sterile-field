@@ -44,6 +44,18 @@ The test sessions were used twice: once for the classifier, then once for the tw
 | `scripts/leakfree_report.py` | write-up tables from saved predictions |
 | `scripts/leakfree_audit_csupp.py` | audit of an earlier result that used the leaky kit boxes |
 
+Code for the paper's later sections (the zero-shot six-condition run, the evidence-first pilots, the fact-extractor
+comparison and the physical-evidence benchmark):
+
+| path | paper section | role |
+|---|---|---|
+| `templates/qwen_benchmark_template.ipynb`, `scripts/qwen_full_supervisor.py`, `qwen_full_upload.py`, `qwen_output_recovery.py` | §5.1 | the six-condition zero-shot run on a Spot L4 (scored with `analyze_baseline.py`) |
+| `scripts/evidence_c4.py`, `c4_evidence.schema.json`, `start_server_evidence_c4.sh`, `compare_arms.py`; `docs/c4_evidence_first_handoff.md` | §4.3, §5.3 | evidence-first prompting (extract T/F/U facts, then classify from text); both pilots |
+| `scripts/prepare_neutral_workspaces.py`, `neutral_workspace_probe.py`, `assess_neutral_workspaces.py` | §4.4 | Qwen proposals of candidate field regions |
+| `scripts/prepare_physical_actors.py`, `physical_multiclass_probe.py`, `physical_probe_client.py`, `physical_multiclass_rules.py`, `assess_physical_subset.py` (+ `prepare_grounded_subset.py`, `grounded_multiclass_probe.py`, `multiclass_client.py`, `multiclass_probe.py`, `multiclass_rules.py`, `graph_evidence_contract.py`, `actor_contact_probe.py`, `deploy_grounded_subset.py`, `temporal_cloud_control.py`) | §4.4, §5.4 | Qwen3-VL-8B per-person physical facts and the fixed rules; `docs/multiclass_subset_experiment.md` |
+| `scripts/gold_guided_prepare.py`, `gold_guided_diagnostics.py`, `gold_guided_gate.py`, `pose_keypoint_extract.py`, `pose_facts.py`, `metric_facts.py`, `vlm_resolution_probe.py`, `vlm_facts.py`, `stage2_pipeline.py` | §4.4, §5.4 | swapping fact sources (pose, track motion, geometric and metric proximity, Qwen3-VL-4B at two resolutions) under fixed rules; `docs/gold_guided_extraction_stage1.md` |
+| `scripts/prepare_physical_labeling.py`, `physical_labeler.py`, `tools/physical_labeler/` | §4.5, §5.5 | the physical-evidence benchmark: clip selection and the local labeling tool; `docs/physical_evidence_labeler.md` |
+
 Run data (frames, tracks, predictions, receipts) lives under the git-ignored
 `notebooks/qwen_benchmark_runs/leakfree-benchmark-001/`; the course kit is not redistributed.
 
@@ -54,5 +66,5 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 LEAKFREE_VERSION=v2 .venv/bin/python scripts/leakfree_report.py   # needs the run directory
 ```
 
-Earlier experiments (improvement arms, evidence-first and temporal-graph pilots, the physical-evidence labeler,
-the full-run notebook) are preserved at the tag `archive/pre-cleanup-2026-11-30`.
+Other earlier experiments not used in the paper (improvement arms 1, 4 and 1+4, temporal-graph
+pilots, workspace-verification probes) are preserved at the tag `archive/pre-cleanup-2026-11-30`.
